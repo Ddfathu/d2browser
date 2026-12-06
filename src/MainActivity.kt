@@ -73,10 +73,12 @@ class MainActivity : Activity() {
         var keepAlive: Boolean = false
         var loaded: Boolean = false
         var desktop: Boolean = false
+        var lastUsed: Long = 0
     }
     private val tabs = mutableListOf<Tab>()
     private var restoring = false
     private var active = -1
+    private var tabClock = 0L
 
     private val chromeUA = "Mozilla/5.0 (Linux; Android 14; POCO C75) AppleWebKit/537.36 (KHTML, like Gecko) d2browser/141.0.7390.122 Mobile Safari/537.36"
     private val desktopUA = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) d2browser/141.0.0.0 Safari/537.36"
@@ -439,10 +441,6 @@ class MainActivity : Activity() {
     }
 
     private fun createTab(url: String, loadNow: Boolean = true, desktop: Boolean = false) {
-        if (tabs.size >= 8) {
-            Toast.makeText(this, "Maksimal 8 tab", Toast.LENGTH_SHORT).show()
-            return
-        }
         val web = WebView(this).apply {
             layoutParams = FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT)
             visibility = View.GONE
@@ -511,7 +509,7 @@ class MainActivity : Activity() {
             }
 
             override fun onPageStarted(view: WebView?, u: String?, favicon: Bitmap?) {
-                if (u != null) { tab.pendingUrl = u; saveTabs() }
+                if (u != null && u != "about:blank") { tab.pendingUrl = u; saveTabs() }
                 if (tabs.getOrNull(active)?.web == view) {
                     if (u != null) urlBar.setText(u)
                     progress.visibility = View.VISIBLE
@@ -527,10 +525,6 @@ class MainActivity : Activity() {
         web.webChromeClient = object : WebChromeClient() {
             override fun onCreateWindow(view: WebView?, isDialog: Boolean, isUserGesture: Boolean, resultMsg: android.os.Message?): Boolean {
                 if (resultMsg == null) return false
-                if (tabs.size >= 8) {
-                    Toast.makeText(this@MainActivity, "Tab penuh (maks 8)", Toast.LENGTH_SHORT).show()
-                    return false
-                }
                 createTab("about:blank")
                 val transport = resultMsg.obj as WebView.WebViewTransport
                 transport.webView = tabs[tabs.size - 1].web
@@ -565,6 +559,26 @@ class MainActivity : Activity() {
         switchTab(tabs.size - 1)
     }
 
+    private fun unloadTab(t: Tab) {
+        val u = t.web.url
+        if (u != null && u != "about:blank") t.pendingUrl = u
+        try { t.web.stopLoading() } catch (e: Exception) { }
+        t.web.loadUrl("about:blank")
+        t.loaded = false
+    }
+
+    private fun trimLoadedTabs() {
+        if (restoring) return
+        var live = tabs.count { it.loaded && !it.keepAlive }
+        while (live > 5) {
+            val victim = tabs.withIndex()
+                .filter { it.index != active && it.value.loaded && !it.value.keepAlive }
+                .minByOrNull { it.value.lastUsed }?.value ?: return
+            unloadTab(victim)
+            live--
+        }
+    }
+
     private fun switchTab(i: Int) {
         if (i < 0 || i >= tabs.size) return
         if (active >= 0 && active != i && active < tabs.size) captureThumb(tabs[active])
@@ -573,6 +587,7 @@ class MainActivity : Activity() {
             tabs[i].web.loadUrl(tabs[i].pendingUrl)
         }
         active = i
+        tabs[i].lastUsed = ++tabClock
         tabs.forEachIndexed { j, t ->
             t.web.visibility = if (j == i) View.VISIBLE else View.GONE
             if (j == i) t.web.onResume() else if (!t.keepAlive) t.web.onPause()
@@ -581,8 +596,9 @@ class MainActivity : Activity() {
         }
         if (::topGridBtn.isInitialized) topGridBtn.text = tabs.size.toString()
         val u = tabs[i].web.url
-        if (u != null) urlBar.setText(u)
+        if (u != null && u != "about:blank") urlBar.setText(u) else if (tabs[i].pendingUrl.isNotBlank()) urlBar.setText(tabs[i].pendingUrl)
         saveTabs()
+        trimLoadedTabs()
     }
 
     private fun closeTab(i: Int) {
@@ -849,7 +865,7 @@ class MainActivity : Activity() {
 
     private fun saveTabs() {
         if (!::prefs.isInitialized || tabs.isEmpty()) return
-        val urls = tabs.map { it.web.url ?: it.pendingUrl }
+        val urls = tabs.map { if (it.loaded) (it.web.url ?: it.pendingUrl) else it.pendingUrl }
         val kas = tabs.map { if (it.keepAlive) "1" else "0" }
         val dks = tabs.map { if (it.desktop) "1" else "0" }
         prefs.edit().putString("tabs_urls", urls.joinToString("\n")).putInt("tabs_active", active).putString("tabs_keepalive", kas.joinToString("\n")).putString("tabs_desktop", dks.joinToString("\n")).apply()
@@ -1241,7 +1257,7 @@ class MainActivity : Activity() {
                 setPadding(0, dp(6), 0, 0)
             }
             val urlT = TextView(this).apply {
-                text = (t.web.url ?: t.pendingUrl) + if (!t.loaded) " • belum dimuat" else ""
+                text = (if (t.loaded) (t.web.url ?: t.pendingUrl) else t.pendingUrl) + if (!t.loaded) " • belum dimuat" else ""
                 setTextColor(colTextDim)
                 textSize = 10f
                 maxLines = 1

@@ -30,7 +30,7 @@ Kenapa browser ini dibuat? Karena pendaftaran akun di banyak situs (contoh: Rail
 
 ## Fitur Browser
 
-- **Multi-tab** (maks 8) dengan chip tab bergaya Chrome, tombol hitung tab berbentuk kotak, dan **grid tab** berisi thumbnail tiap tab.
+- **Multi-tab tanpa batas jumlah** dengan chip tab bergaya Chrome. Supaya RAM tetap aman, yang benar-benar dimuat di memori dibatasi 5 tab terakhir dipakai (di luar tab yang di-pin Selalu Hidup) - tab lain tetap ada sebagai catatan ringan dan dimuat lagi saat dibuka, persis cara Chrome membuang tab lama, tombol hitung tab berbentuk kotak, dan **grid tab** berisi thumbnail tiap tab.
 - **Tab persisten** — semua tab (URL, mode desktop per tab, status keep-alive) tersimpan dan dipulihkan saat app dibuka lagi.
 - **Lazy loading tab** — saat app start, hanya tab terakhir yang dipakai dan tab keep-alive yang dimuat; tab lain baru dimuat saat pertama kali dibuka (hemat RAM & kuota).
 - **📌 Selalu Hidup (keep-alive) per tab** — tekan lama chip tab atau kartu grid untuk mengunci tab agar WebView-nya tidak di-pause di background.
