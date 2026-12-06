@@ -68,6 +68,20 @@ class MainActivity : Activity() {
         val v = if (::prefs.isInitialized) (prefs.getString("cloud_base", "") ?: "").trim() else ""
         return if (v.isNotEmpty()) v else cloudDefault
     }
+    private fun cloudSid(): String {
+        var s = if (::prefs.isInitialized) (prefs.getString("cloud_sid", "") ?: "") else ""
+        if (s.isEmpty()) {
+            s = "hp" + Integer.toHexString((Math.random() * 0xFFFFFF).toInt()).padStart(6, '0')
+            if (::prefs.isInitialized) prefs.edit().putString("cloud_sid", s).apply()
+        }
+        return s
+    }
+    private fun cloudUrl(): String {
+        val b = cloudBase()
+        if (b.contains("&s=") || b.contains("?s=")) return b
+        val sep = if (b.contains("?")) "&" else "?"
+        return b + sep + "s=" + cloudSid()
+    }
     private fun relayBase(): String {
         val v = if (::prefs.isInitialized) (prefs.getString("remote_base", "") ?: "").trim().trimEnd('/') else ""
         return if (v.isNotEmpty()) v else defaultRelay
@@ -1390,7 +1404,7 @@ class MainActivity : Activity() {
         cloudOverlay?.bringToFront()
         val w = cloudWeb
         if (w != null) {
-            if (w.url == null) w.loadUrl(cloudBase()) else w.evaluateJavascript("CB.connect()", null)
+            if (w.url == null) w.loadUrl(cloudUrl()) else w.evaluateJavascript("CB.connect()", null)
         }
         Toast.makeText(this, "Mode Cloud ON — browser jalan di server Railway", Toast.LENGTH_SHORT).show()
     }
@@ -1470,7 +1484,7 @@ class MainActivity : Activity() {
                 prefs.edit().putString("cloud_base", v).apply()
                 if (cloudOn) {
                     cloudWeb?.evaluateJavascript("CB.disconnect()", null)
-                    cloudWeb?.loadUrl(cloudBase())
+                    cloudWeb?.loadUrl(cloudUrl())
                 }
                 Toast.makeText(this, "Server cloud disimpan", Toast.LENGTH_SHORT).show()
             }
@@ -1478,7 +1492,7 @@ class MainActivity : Activity() {
                 prefs.edit().remove("cloud_base").apply()
                 if (cloudOn) {
                     cloudWeb?.evaluateJavascript("CB.disconnect()", null)
-                    cloudWeb?.loadUrl(cloudBase())
+                    cloudWeb?.loadUrl(cloudUrl())
                 }
                 Toast.makeText(this, "Server cloud balik ke bawaan", Toast.LENGTH_SHORT).show()
             }
