@@ -62,7 +62,12 @@ class MainActivity : Activity() {
     private var devMode = false
     @Volatile private var desktopFetchStatus = "belum jalan"
     private val defaultRelay = ""
-    private val registerUrl = "https://worker-kamu.workers.dev"
+    private val registerUrl = "https://d2browser-relay.ddfathu5.workers.dev"
+    private val cloudDefault = "https://server-cloud-kamu.up.railway.app/?token=TOKEN_KAMU"
+    private fun cloudBase(): String {
+        val v = if (::prefs.isInitialized) (prefs.getString("cloud_base", "") ?: "").trim() else ""
+        return if (v.isNotEmpty()) v else cloudDefault
+    }
     private fun relayBase(): String {
         val v = if (::prefs.isInitialized) (prefs.getString("remote_base", "") ?: "").trim().trimEnd('/') else ""
         return if (v.isNotEmpty()) v else defaultRelay
@@ -106,6 +111,11 @@ class MainActivity : Activity() {
     private lateinit var topMenuBtn: Button
     private lateinit var topGridBtn: Button
     private var gridOverlay: FrameLayout? = null
+    private var cloudOverlay: FrameLayout? = null
+    private var cloudWeb: WebView? = null
+    private var cloudUrlBar: EditText? = null
+    private var cloudStatusTv: TextView? = null
+    private var cloudOn = false
     private val colBar: Int get() = if (lightTheme) Color.rgb(255, 255, 255) else Color.rgb(32, 33, 36)
     private val colPill: Int get() = if (lightTheme) Color.rgb(241, 243, 244) else Color.rgb(48, 49, 52)
     private val colTabOn: Int get() = if (lightTheme) Color.rgb(232, 234, 237) else Color.rgb(60, 64, 67)
@@ -377,6 +387,8 @@ class MainActivity : Activity() {
         menu.menu.add(0, 16, 0, "Ganti Server Remote…")
         menu.menu.add(0, 17, 0, "🔑 Buat Kunci Relay (daftar)")
         menu.menu.add(0, 18, 0, "Interval cek relay: " + pollSeconds() + " detik")
+        menu.menu.add(0, 19, 0, "\u2601 Mode Cloud: " + if (cloudOn) "ON" else "OFF")
+        menu.menu.add(0, 20, 0, "Server Cloud (URL Railway)\u2026")
         menu.setOnMenuItemClickListener { item ->
             when (item.itemId) {
                 1 -> createTab("https://www.google.com")
@@ -419,6 +431,12 @@ class MainActivity : Activity() {
                 }
                 18 -> {
                     showPollIntervalDialog()
+                }
+                19 -> {
+                    if (cloudOn) closeCloud() else openCloud()
+                }
+                20 -> {
+                    showCloudServerDialog()
                 }
                 17 -> {
                     createTab(registerUrl)
@@ -1212,6 +1230,170 @@ class MainActivity : Activity() {
     private fun sendResult(text: String) = sendResult(listOf(text))
 
 
+    inner class CloudCtl {
+        @android.webkit.JavascriptInterface
+        fun onStatus(s: String) {
+            runOnUiThread { cloudStatusTv?.text = s }
+        }
+
+        @android.webkit.JavascriptInterface
+        fun onUrl(u: String) {
+            runOnUiThread {
+                val b = cloudUrlBar
+                if (b != null && !b.hasFocus()) b.setText(u)
+            }
+        }
+    }
+
+    private fun buildCloudOverlay() {
+        val overlay = FrameLayout(this).apply {
+            setBackgroundColor(colBar)
+            layoutParams = FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT)
+            visibility = View.GONE
+        }
+        val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        val bar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = android.view.Gravity.CENTER_VERTICAL
+            setPadding(dp(6), dp(6), dp(6), dp(6))
+        }
+        val backB = Button(this).apply {
+            text = "←"
+            setTextColor(colTextMain)
+            background = tabBg(false)
+            setOnClickListener { cloudWeb?.evaluateJavascript("CB.back()", null) }
+        }
+        val urlEt = EditText(this).apply {
+            hint = "alamat situs…"
+            setSingleLine(true)
+            inputType = android.text.InputType.TYPE_TEXT_VARIATION_URI
+            imeOptions = EditorInfo.IME_ACTION_GO
+            setTextColor(colTextMain)
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            setOnEditorActionListener { _, actionId, _ ->
+                if (actionId == EditorInfo.IME_ACTION_GO) { cloudGo(); clearFocus(); true } else false
+            }
+        }
+        val goB = Button(this).apply {
+            text = "Go"
+            setTextColor(colTextMain)
+            background = tabBg(false)
+            setOnClickListener { cloudGo() }
+        }
+        val kbB = Button(this).apply {
+            text = "⌨"
+            setTextColor(colTextMain)
+            background = tabBg(false)
+            setOnClickListener { showCloudTypeDialog() }
+        }
+        val xB = Button(this).apply {
+            text = "✕"
+            setTextColor(colTextMain)
+            background = tabBg(false)
+            setOnClickListener { closeCloud() }
+        }
+        bar.addView(backB); bar.addView(urlEt); bar.addView(goB); bar.addView(kbB); bar.addView(xB)
+        col.addView(bar)
+        val st = TextView(this).apply {
+            text = "Mode Cloud"
+            setTextColor(colTextDim)
+            textSize = 12f
+            setPadding(dp(10), 0, dp(10), dp(4))
+        }
+        col.addView(st)
+        val wv = WebView(this).apply {
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f)
+            settings.javaScriptEnabled = true
+            addJavascriptInterface(CloudCtl(), "CloudCtl")
+            webViewClient = WebViewClient()
+        }
+        col.addView(wv)
+        overlay.addView(col)
+        container.addView(overlay)
+        cloudOverlay = overlay
+        cloudWeb = wv
+        cloudUrlBar = urlEt
+        cloudStatusTv = st
+    }
+
+    private fun openCloud() {
+        if (cloudOverlay == null) buildCloudOverlay()
+        cloudOn = true
+        cloudOverlay?.visibility = View.VISIBLE
+        cloudOverlay?.bringToFront()
+        val w = cloudWeb
+        if (w != null) {
+            if (w.url == null) w.loadUrl(cloudBase()) else w.evaluateJavascript("CB.connect()", null)
+        }
+        Toast.makeText(this, "Mode Cloud ON — browser jalan di server Railway", Toast.LENGTH_SHORT).show()
+    }
+
+    private fun closeCloud() {
+        cloudOn = false
+        cloudWeb?.evaluateJavascript("CB.disconnect()", null)
+        cloudOverlay?.visibility = View.GONE
+        Toast.makeText(this, "Mode Cloud OFF", Toast.LENGTH_SHORT).show()
+    }
+
+    private fun cloudGo() {
+        var u = (cloudUrlBar?.text?.toString() ?: "").trim()
+        if (u.isEmpty()) return
+        if (!u.startsWith("http://") && !u.startsWith("https://")) {
+            u = if (u.contains(".") && !u.contains(" ")) "https://" + u else "https://www.google.com/search?q=" + Uri.encode(u)
+        }
+        cloudWeb?.evaluateJavascript("CB.nav(" + org.json.JSONObject.quote(u) + ")", null)
+    }
+
+    private fun showCloudTypeDialog() {
+        val et = EditText(this).apply {
+            hint = "teks buat diketik di halaman cloud…"
+        }
+        AlertDialog.Builder(this)
+            .setTitle("Ketik di Browser Cloud")
+            .setView(et)
+            .setPositiveButton("Kirim teks") { _, _ ->
+                val s = et.text.toString()
+                if (s.isNotEmpty()) cloudWeb?.evaluateJavascript("CB.typeText(" + org.json.JSONObject.quote(s) + ")", null)
+            }
+            .setNeutralButton("Enter ⏎") { _, _ ->
+                cloudWeb?.evaluateJavascript("CB.key('Enter')", null)
+            }
+            .setNegativeButton("Batal", null)
+            .show()
+    }
+
+    private fun showCloudServerDialog() {
+        val et = EditText(this).apply {
+            setText(cloudBase())
+            hint = "https://proyek.up.railway.app/?token=..."
+            setSingleLine(true)
+        }
+        AlertDialog.Builder(this)
+            .setTitle("Server Cloud (URL Railway)")
+            .setMessage("Alamat server browser cloud kamu di Railway, lengkap dengan token-nya. Siapa pun yang tahu alamat lengkap ini bisa memakai browser cloud-mu — jaga seperti password. Reset mengembalikan alamat bawaan.")
+            .setView(et)
+            .setPositiveButton("Simpan") { _, _ ->
+                var v = et.text.toString().trim()
+                if (v.isNotEmpty() && !v.startsWith("http://") && !v.startsWith("https://")) v = "https://" + v
+                prefs.edit().putString("cloud_base", v).apply()
+                if (cloudOn) {
+                    cloudWeb?.evaluateJavascript("CB.disconnect()", null)
+                    cloudWeb?.loadUrl(cloudBase())
+                }
+                Toast.makeText(this, "Server cloud disimpan", Toast.LENGTH_SHORT).show()
+            }
+            .setNeutralButton("Reset") { _, _ ->
+                prefs.edit().remove("cloud_base").apply()
+                if (cloudOn) {
+                    cloudWeb?.evaluateJavascript("CB.disconnect()", null)
+                    cloudWeb?.loadUrl(cloudBase())
+                }
+                Toast.makeText(this, "Server cloud balik ke bawaan", Toast.LENGTH_SHORT).show()
+            }
+            .setNegativeButton("Batal", null)
+            .show()
+    }
+
     private fun showRemoteServerDialog() {
         val et = EditText(this).apply {
             setText(relayBase())
@@ -1638,6 +1820,10 @@ class MainActivity : Activity() {
         }
         if (keyCode == KeyEvent.KEYCODE_BACK && gridOverlay?.visibility == View.VISIBLE) {
             hideTabGrid()
+            return true
+        }
+        if (keyCode == KeyEvent.KEYCODE_BACK && cloudOverlay?.visibility == View.VISIBLE) {
+            closeCloud()
             return true
         }
         if (keyCode == KeyEvent.KEYCODE_BACK && active >= 0) {
