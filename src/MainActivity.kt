@@ -521,12 +521,23 @@ class MainActivity : Activity() {
                 // apa pun dulu \u2014 loadUrl("about:blank") membatalkan navigasi
                 // popup sehingga tab nyangkut kosong. Chromium yang
                 // menavigasikan WebView ini ke URL yang diklik.
+                val hitUrl = try { view?.hitTestResult?.extra } catch (e: Exception) { null }
                 createTab("", loadNow = false)
                 val newTab = tabs[tabs.size - 1]
                 newTab.loaded = true
                 val transport = resultMsg.obj as WebView.WebViewTransport
                 transport.webView = newTab.web
                 resultMsg.sendToTarget()
+                // Anjing penjaga: makin banyak tab, makin lama kerjaan sebelum
+                // serah-terima, dan navigasi popup bisa kalah balapan lalu
+                // nyangkut di about:blank. Kalau 1,5 detik tab masih kosong
+                // dan URL kliknya ketahuan, muat paksa URL itu.
+                if (!hitUrl.isNullOrBlank() && (hitUrl.startsWith("http://") || hitUrl.startsWith("https://"))) {
+                    Handler(Looper.getMainLooper()).postDelayed({
+                        val cur = newTab.web.url
+                        if (cur.isNullOrBlank() || cur == "about:blank") newTab.web.loadUrl(hitUrl)
+                    }, 1500)
+                }
                 return true
             }
             override fun onCloseWindow(window: WebView?) {
