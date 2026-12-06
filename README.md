@@ -82,6 +82,18 @@ Dua implementasi relay disediakan dan **protokolnya identik**:
 | Ketahanan | Jalan terus, tidak tergantung VPS | Mati kalau VPS mati |
 | Catatan | Durable Objects tidak dipakai; D1 dipilih karena konsisten kuat dan murah dibaca | Simpan kunci di env `WM_SECRET` |
 
+### Multi-User & Pendaftaran Mandiri (relay-worker.js versi terbaru)
+
+`relay-worker.js` di repo ini adalah relay **multi-user**:
+
+- Halaman utama Worker (`/`) adalah **halaman pendaftaran**: pengunjung mengisi nama, Worker membuatkan kunci acak, menyimpannya di tabel `users` (D1), lalu menampilkan halaman hasil berisi **alamat relay pribadi** (siap salin) dan **teks perintah lengkap untuk Muse** (siap salin, alamat sudah terisi).
+- Kotak surat tiap user terpisah berdasarkan kuncinya: `/wm/<kunci>/cmd|res`. Kunci yang tidak terdaftar ditolak `404`.
+- Konstanta `OWNER_KEY` adalah kunci pemilik server yang selalu valid tanpa daftar — dipakai agar alamat relay lama pemilik tetap jalan. Ganti placeholder-nya dengan kunci kamu sendiri, atau biarkan saja (pendaftaran tetap berfungsi).
+- Pemilik server bisa mencabut akses user mana pun dengan menghapus baris kuncinya dari tabel `users`.
+- Di aplikasi, alamat relay bawaan sekarang **kosong**. Pengguna baru memakai menu **⋮ → 🔑 Buat Kunci Relay (daftar)** untuk membuka halaman pendaftaran Worker ini langsung dari dalam app, lalu menempel alamat pribadinya di **⋮ → Ganti Server Remote…**.
+
+Catatan kuota: Worker gratis dibatasi ±100 ribu request/hari dan tiap HP yang mode Remote-nya ON memeriksa kotak surat tiap ±2 detik (±43 ribu/hari), jadi satu Worker gratis realistis untuk 2–3 pengguna aktif. Untuk komunitas lebih besar, tiap pengguna deploy Worker sendiri dari file ini.
+
 ## Isi Repo
 
 ```
