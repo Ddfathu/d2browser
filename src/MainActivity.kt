@@ -1615,7 +1615,31 @@ class MainActivity : Activity() {
         if (active >= 0) switchTab(active)
     }
 
+    private fun exitUrlEditing() {
+        hideSuggest()
+        val t = tabs.getOrNull(active)
+        val u = t?.web?.url ?: t?.pendingUrl ?: ""
+        urlBar.setText(if (u == "about:blank") "" else u)
+        urlAllSelected = false
+        urlBar.clearFocus()
+        try {
+            val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as android.view.inputmethod.InputMethodManager
+            imm.hideSoftInputFromWindow(urlBar.windowToken, 0)
+        } catch (e: Exception) { }
+    }
+
     override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
+        if (keyCode == KeyEvent.KEYCODE_BACK && ::urlBar.isInitialized && urlBar.hasFocus()) {
+            // Lagi ngedit URL / menu saran kebuka: Back cuma nutup mode edit
+            // (keyboard turun, bilah balik normal) \u2014 BUKAN mundur halaman,
+            // apalagi keluar aplikasi.
+            exitUrlEditing()
+            return true
+        }
+        if (keyCode == KeyEvent.KEYCODE_BACK && gridOverlay?.visibility == View.VISIBLE) {
+            hideTabGrid()
+            return true
+        }
         if (keyCode == KeyEvent.KEYCODE_BACK && active >= 0) {
             val t = tabs[active]
             if (t.web.canGoBack()) {
