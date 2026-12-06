@@ -517,9 +517,15 @@ class MainActivity : Activity() {
         web.webChromeClient = object : WebChromeClient() {
             override fun onCreateWindow(view: WebView?, isDialog: Boolean, isUserGesture: Boolean, resultMsg: android.os.Message?): Boolean {
                 if (resultMsg == null) return false
-                createTab("about:blank")
+                // WebView popup diserahkan POLOS ke Chromium: jangan loadUrl
+                // apa pun dulu \u2014 loadUrl("about:blank") membatalkan navigasi
+                // popup sehingga tab nyangkut kosong. Chromium yang
+                // menavigasikan WebView ini ke URL yang diklik.
+                createTab("", loadNow = false)
+                val newTab = tabs[tabs.size - 1]
+                newTab.loaded = true
                 val transport = resultMsg.obj as WebView.WebViewTransport
-                transport.webView = tabs[tabs.size - 1].web
+                transport.webView = newTab.web
                 resultMsg.sendToTarget()
                 return true
             }
