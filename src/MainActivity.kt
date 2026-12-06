@@ -42,6 +42,7 @@ import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
 import android.widget.PopupMenu
 import android.widget.ProgressBar
+import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 
@@ -95,6 +96,11 @@ class MainActivity : Activity() {
     private val desktopUA = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) d2browser/141.0.0.0 Safari/537.36"
     private var lightTheme = false
     private var urlAllSelected = false
+    private lateinit var suggestBox: ScrollView
+    private lateinit var suggestList: LinearLayout
+    private data class HistEntry(val url: String, var title: String, var visits: Int, var last: Long)
+    private val histList = mutableListOf<HistEntry>()
+    private val searchList = mutableListOf<String>()
     private lateinit var topNewBtn: Button
     private lateinit var topReloadBtn: Button
     private lateinit var topMenuBtn: Button
@@ -211,6 +217,15 @@ class MainActivity : Activity() {
         }
         root.addView(progress)
 
+        suggestList = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        suggestBox = ScrollView(this).apply {
+            setBackgroundColor(colBar)
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(252))
+            visibility = View.GONE
+            addView(suggestList)
+        }
+        root.addView(suggestBox)
+
         container = FrameLayout(this).apply {
             layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f)
         }
@@ -257,17 +272,9 @@ class MainActivity : Activity() {
         remoteOn = prefs.getBoolean("remote_on", false)
         if (remoteOn) remoteStatus = "jalan (layanan latar)"
         if (prefs.getBoolean("remote_on", false)) startRemote()
+        loadHistory()
 
-        val go = {
-            var u = urlBar.text.toString().trim()
-            if (u.isNotEmpty() && active >= 0) {
-                if (!u.startsWith("http://") && !u.startsWith("https://")) {
-                    u = if (u.contains(".") && !u.contains(" ")) "https://$u"
-                        else "https://www.google.com/search?q=" + java.net.URLEncoder.encode(u, "UTF-8")
-                }
-                tabs[active].web.loadUrl(u)
-            }
-        }
+        val go = { submitUrlBar() }
         goBtnSetup(go)
         urlBar.setOnClickListener {
             if (!urlAllSelected) {
@@ -284,6 +291,7 @@ class MainActivity : Activity() {
                     urlAllSelected = true
                 }
             }
+            if (!hasFocus) hideSuggest()
             val vis = if (hasFocus) View.GONE else View.VISIBLE
             gridBtn.visibility = vis
             newBtn.visibility = vis
@@ -295,6 +303,7 @@ class MainActivity : Activity() {
             override fun onTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
             override fun afterTextChanged(s: Editable?) {
                 if (!(urlBar.selectionStart == 0 && urlBar.selectionEnd == (s?.length ?: 0))) urlAllSelected = false
+                refreshSuggestions()
             }
         })
         reloadBtn.setOnClickListener { if (active >= 0) tabs[active].web.reload() }
@@ -510,6 +519,7 @@ class MainActivity : Activity() {
             }
             override fun onPageFinished(view: WebView?, u: String?) {
                 if (tabs.getOrNull(active)?.web == view) progress.visibility = View.GONE
+                if (u != null) recordHistory(u, view?.title ?: tab.title)
                 if (view != null && u != null) injectHelpers(view, u)
                 if (view != null && tab.desktop) forceDesktopViewport(view)
                 captureThumb(tab)
@@ -558,6 +568,140 @@ class MainActivity : Activity() {
             }
         }
         web.setOnTouchListener { v, ev -> handlePull(v as WebView, ev); false }
+    }
+
+    private fun submitUrlBar() {
+        var u = urlBar.text.toString().trim()
+        if (u.isEmpty() || active < 0) return
+        hideSuggest()
+        if (!u.startsWith("http://") && !u.startsWith("https://")) {
+            u = if (u.contains(".") && !u.contains(" ")) "https://$u"
+                else { recordSearch(u); "https://www.google.com/search?q=" + java.net.URLEncoder.encode(u, "UTF-8") }
+        }
+        tabs[active].web.loadUrl(u)
+    }
+
+    private fun recordSearch(q: String) {
+        val t = q.trim()
+        if (t.isEmpty() || !::prefs.isInitialized) return
+        searchList.removeAll { it.equals(t, true) }
+        searchList.add(0, t)
+        while (searchList.size > 50) searchList.removeAt(searchList.size - 1)
+        prefs.edit().putString("searches_v1", searchList.joinToString("\n")).apply()
+    }
+
+    private fun recordHistory(url: String, title: String) {
+        if (!url.startsWith("http") || !::prefs.isInitialized) return
+        if (url.contains("google.com/search")) {
+            try {
+                val q = Uri.parse(url).getQueryParameter("q")
+                if (!q.isNullOrBlank()) recordSearch(q)
+            } catch (e: Exception) { }
+            return
+        }
+        val cleanTitle = title.replace(Regex("[\n\u0001]"), " ").trim()
+        val now = System.currentTimeMillis()
+        val ex = histList.firstOrNull { it.url == url }
+        if (ex != null) {
+            ex.visits++
+            ex.last = now
+            if (cleanTitle.isNotBlank()) ex.title = cleanTitle
+            histList.remove(ex)
+            histList.add(0, ex)
+        } else {
+            histList.add(0, HistEntry(url, cleanTitle, 1, now))
+        }
+        while (histList.size > 200) histList.removeAt(histList.size - 1)
+        saveHistory()
+    }
+
+    private fun saveHistory() {
+        val sb = StringBuilder()
+        for (h in histList) sb.append(h.url).append('\u0001').append(h.title).append('\u0001').append(h.visits).append('\u0001').append(h.last).append('\n')
+        prefs.edit().putString("history_v1", sb.toString()).apply()
+    }
+
+    private fun loadHistory() {
+        val raw = prefs.getString("history_v1", "") ?: ""
+        histList.clear()
+        for (ln in raw.split("\n")) {
+            val p = ln.split('\u0001')
+            if (p.size == 4) histList.add(HistEntry(p[0], p[1], p[2].toIntOrNull() ?: 1, p[3].toLongOrNull() ?: 0))
+        }
+        val rawS = prefs.getString("searches_v1", "") ?: ""
+        searchList.clear()
+        searchList.addAll(rawS.split("\n").filter { it.isNotBlank() })
+    }
+
+    private fun hideSuggest() {
+        if (::suggestBox.isInitialized) suggestBox.visibility = View.GONE
+    }
+
+    private fun suggestRow(main: String, sub: String, act: () -> Unit): View {
+        val row = LinearLayout(this)
+        row.orientation = LinearLayout.VERTICAL
+        row.setPadding(dp(16), dp(9), dp(16), dp(9))
+        row.isClickable = true
+        val t1 = TextView(this)
+        t1.text = main
+        t1.setTextColor(colTextMain)
+        t1.textSize = 14f
+        t1.setSingleLine(true)
+        t1.ellipsize = android.text.TextUtils.TruncateAt.END
+        val t2 = TextView(this)
+        t2.text = sub
+        t2.setTextColor(colTextDim)
+        t2.textSize = 12f
+        t2.setSingleLine(true)
+        t2.ellipsize = android.text.TextUtils.TruncateAt.END
+        row.addView(t1)
+        row.addView(t2)
+        row.setOnClickListener { act() }
+        return row
+    }
+
+    private fun refreshSuggestions() {
+        if (!::suggestBox.isInitialized) return
+        if (!urlBar.hasFocus()) { hideSuggest(); return }
+        val q = urlBar.text.toString().trim()
+        if (q.isEmpty()) { hideSuggest(); return }
+        val ql = q.lowercase()
+        suggestList.removeAllViews()
+        var count = 0
+        if (!q.startsWith("http")) {
+            suggestList.addView(suggestRow("\uD83D\uDD0D " + q, "Telusuri di Google") {
+                urlBar.setText(q)
+                submitUrlBar()
+                urlBar.clearFocus()
+            })
+            count++
+        }
+        val matches = histList
+            .filter { it.url.lowercase().contains(ql) || it.title.lowercase().contains(ql) }
+            .sortedByDescending { it.visits }
+        for (h in matches) {
+            if (count >= 7) break
+            val u = h.url
+            suggestList.addView(suggestRow(if (h.title.isNotBlank()) h.title else u, u) {
+                hideSuggest()
+                urlBar.clearFocus()
+                if (active >= 0) tabs[active].web.loadUrl(u)
+            })
+            count++
+        }
+        for (s in searchList) {
+            if (count >= 7) break
+            if (s.equals(q, true)) continue
+            if (!s.lowercase().contains(ql)) continue
+            val sq = s
+            suggestList.addView(suggestRow("\uD83D\uDD0D " + sq, "Penelusuran sebelumnya") {
+                urlBar.setText(sq)
+                submitUrlBar()
+                urlBar.clearFocus()
+            })
+            count++
+        }
+        suggestBox.visibility = if (count > 0) View.VISIBLE else View.GONE
     }
 
     private fun createTab(url: String, loadNow: Boolean = true, desktop: Boolean = false, insertAt: Int = -1, openerTab: Tab? = null): Tab {
@@ -665,6 +809,7 @@ class MainActivity : Activity() {
         if (u != null && u != "about:blank") urlBar.setText(u) else if (tabs[i].pendingUrl.isNotBlank()) urlBar.setText(tabs[i].pendingUrl)
         saveTabs()
         trimLoadedTabs()
+        hideSuggest()
     }
 
     private fun closeTab(i: Int) {
