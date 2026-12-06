@@ -179,7 +179,9 @@ class MainActivity : Activity() {
             layoutParams = LinearLayout.LayoutParams(dp(36), dp(36)).apply { setMargins(dp(6), 0, 0, 0) }
         }
         topGridBtn = gridBtn
-        gridBtn.setOnClickListener { showTabGrid() }
+        gridBtn.setOnClickListener {
+            if (gridOverlay?.visibility == View.VISIBLE) hideTabGrid() else showTabGrid()
+        }
         val newBtn = barBtn("+")
         newBtn.textSize = 28f
         topNewBtn = newBtn; topReloadBtn = reloadBtn; topMenuBtn = menuBtn
@@ -1298,7 +1300,11 @@ class MainActivity : Activity() {
             columnCount = 2
             setPadding(dp(8), dp(4), dp(8), dp(12))
         }
-        tabs.forEachIndexed { idx, t ->
+        val order = mutableListOf<Int>()
+        if (active >= 0 && active < tabs.size) order.add(active)
+        tabs.indices.forEach { if (it != active) order.add(it) }
+        order.forEachIndexed { pos, idx ->
+            val t = tabs[idx]
             val card = LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL
                 background = tabBg(idx == active)
@@ -1307,8 +1313,8 @@ class MainActivity : Activity() {
             val lp = android.widget.GridLayout.LayoutParams().apply {
                 width = 0
                 height = LinearLayout.LayoutParams.WRAP_CONTENT
-                columnSpec = android.widget.GridLayout.spec(idx % 2, 1f)
-                rowSpec = android.widget.GridLayout.spec(idx / 2)
+                columnSpec = android.widget.GridLayout.spec(pos % 2, 1f)
+                rowSpec = android.widget.GridLayout.spec(pos / 2)
                 setMargins(dp(5), dp(5), dp(5), dp(5))
             }
             card.layoutParams = lp
