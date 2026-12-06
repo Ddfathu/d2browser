@@ -153,8 +153,9 @@ export default {
           await env.MAILBOX_DB.prepare("INSERT INTO mb (k, v) VALUES (?, ?)").bind(k, body.slice(0, 4000)).run();
           return Response.json({ ok: true });
         }
-        const pat = box + "res:%";
-        const rows = await env.MAILBOX_DB.prepare("SELECT k, v FROM mb WHERE k LIKE '" + pat + "' ORDER BY k").all();
+        const lo = box + "res:";
+        const hi = box + "res:~";
+        const rows = await env.MAILBOX_DB.prepare("SELECT k, v FROM mb WHERE k >= ? AND k < ? ORDER BY k").bind(lo, hi).all();
         const list = rows.results || [];
         if (list.length) {
           const ph = list.map(() => "?").join(",");
