@@ -351,6 +351,7 @@ class MainActivity : Activity() {
         menu.menu.add(0, 15, 0, "Status remote: " + remoteStatus)
         menu.menu.add(0, 16, 0, "Ganti Server Remote…")
         menu.menu.add(0, 17, 0, "🔑 Buat Kunci Relay (daftar)")
+        menu.menu.add(0, 18, 0, "Interval cek relay: " + pollSeconds() + " detik")
         menu.setOnMenuItemClickListener { item ->
             when (item.itemId) {
                 1 -> createTab("https://www.google.com")
@@ -390,6 +391,9 @@ class MainActivity : Activity() {
                 }
                 16 -> {
                     showRemoteServerDialog()
+                }
+                18 -> {
+                    showPollIntervalDialog()
                 }
                 17 -> {
                     createTab(registerUrl)
@@ -1014,6 +1018,31 @@ class MainActivity : Activity() {
             .show()
     }
 
+    private fun showPollIntervalDialog() {
+        val et = EditText(this).apply {
+            setText(pollSeconds().toString())
+            hint = "2 - 120"
+            inputType = android.text.InputType.TYPE_CLASS_NUMBER
+            setSingleLine(true)
+        }
+        AlertDialog.Builder(this)
+            .setTitle("Interval Cek Relay")
+            .setMessage("Berapa detik sekali aplikasi mengecek kotak surat relay. Kecil = perintah cepat sampai tapi boros kuota Worker & baterai. Besar = hemat kuota (penting kalau satu Worker dipakai bareng-bareng). Berlaku langsung, tidak perlu restart remote.")
+            .setView(et)
+            .setPositiveButton("Simpan") { _, _ ->
+                val v = et.text.toString().toIntOrNull()?.coerceIn(2, 120) ?: 2
+                prefs.edit().putInt("remote_poll_s", v).apply()
+                Toast.makeText(this, "Interval cek relay: " + v + " detik", Toast.LENGTH_SHORT).show()
+            }
+            .setNegativeButton("Batal", null)
+            .show()
+    }
+
+    private fun pollSeconds(): Int {
+        if (!::prefs.isInitialized) return 2
+        return prefs.getInt("remote_poll_s", 2).coerceIn(2, 120)
+    }
+
     private fun startRemote() {
         if (relayBase().isBlank()) {
             remoteOn = false
@@ -1036,7 +1065,7 @@ class MainActivity : Activity() {
                 } catch (e: Exception) {
                     remoteStatus = "error: " + e.javaClass.simpleName
                 }
-                try { Thread.sleep(2000) } catch (e: Exception) { }
+                try { Thread.sleep(pollSeconds() * 1000L) } catch (e: Exception) { }
             }
         }
         remoteThread?.start()
