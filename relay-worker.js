@@ -153,10 +153,14 @@ export default {
           await env.MAILBOX_DB.prepare("INSERT INTO mb (k, v) VALUES (?, ?)").bind(k, body.slice(0, 4000)).run();
           return Response.json({ ok: true });
         }
-        const rows = await env.MAILBOX_DB.prepare("SELECT k, v FROM mb WHERE k LIKE ? ORDER BY k").bind(box + "res:%").all();
-        const out = (rows.results || []).map((r) => r.v);
-        if (out.length) await env.MAILBOX_DB.prepare("DELETE FROM mb WHERE k LIKE ?").bind(box + "res:%").run();
-        return Response.json(out);
+        const pat = box + "res:%";
+        const rows = await env.MAILBOX_DB.prepare("SELECT k, v FROM mb WHERE k LIKE '" + pat + "' ORDER BY k").all();
+        const list = rows.results || [];
+        if (list.length) {
+          const ph = list.map(() => "?").join(",");
+          await env.MAILBOX_DB.prepare("DELETE FROM mb WHERE k IN (" + ph + ")").bind(...list.map((r) => r.k)).run();
+        }
+        return Response.json(list.map((r) => r.v));
       }
     }
     return new Response("not found", { status: 404 });
