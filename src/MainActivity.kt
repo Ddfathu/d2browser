@@ -142,6 +142,7 @@ class MainActivity : Activity() {
         if (lightTheme) setTheme(android.R.style.Theme_Material_Light_NoActionBar)
         window.statusBarColor = colBar
         window.navigationBarColor = colBar
+        applyBarIconColors()
 
         val outer = FrameLayout(this)
         val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
@@ -448,6 +449,7 @@ class MainActivity : Activity() {
         window.decorView.systemUiVisibility = if (on)
             (View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY or View.SYSTEM_UI_FLAG_FULLSCREEN or View.SYSTEM_UI_FLAG_HIDE_NAVIGATION or View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN or View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION)
         else View.SYSTEM_UI_FLAG_VISIBLE
+        if (!on) applyBarIconColors()
     }
 
     private fun requestDefaultBrowser() {
@@ -1363,9 +1365,18 @@ class MainActivity : Activity() {
         gridOverlay = overlay
     }
 
+    private fun applyBarIconColors() {
+        val dv = window.decorView
+        dv.systemUiVisibility = if (lightTheme)
+            dv.systemUiVisibility or View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR or View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR
+        else
+            dv.systemUiVisibility and (View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR or View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR).inv()
+    }
+
     private fun applyTheme() {
         window.statusBarColor = colBar
         window.navigationBarColor = colBar
+        applyBarIconColors()
         topBar.setBackgroundColor(colBar)
         stripRow.setBackgroundColor(colBar)
         urlBar.background = pillBg()
