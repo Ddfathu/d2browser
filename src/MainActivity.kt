@@ -116,6 +116,9 @@ class MainActivity : Activity() {
     private var cloudUrlBar: EditText? = null
     private var cloudStatusTv: TextView? = null
     private var cloudOn = false
+    private var cloudKeys: EditText? = null
+    private var cloudDirect = false
+    private var cloudShadow = ""
     private val colBar: Int get() = if (lightTheme) Color.rgb(255, 255, 255) else Color.rgb(32, 33, 36)
     private val colPill: Int get() = if (lightTheme) Color.rgb(241, 243, 244) else Color.rgb(48, 49, 52)
     private val colTabOn: Int get() = if (lightTheme) Color.rgb(232, 234, 237) else Color.rgb(60, 64, 67)
@@ -1297,7 +1300,8 @@ class MainActivity : Activity() {
             minWidth = 0; minimumWidth = 0; minHeight = 0; minimumHeight = 0
             setPadding(dp(4), dp(6), dp(4), dp(6))
             layoutParams = LinearLayout.LayoutParams(dp(44), LinearLayout.LayoutParams.WRAP_CONTENT)
-            setOnClickListener { showCloudTypeDialog() }
+            setOnClickListener { toggleDirectKeyboard() }
+            setOnLongClickListener { showCloudTypeDialog(); true }
         }
         val xB = Button(this).apply {
             text = "✕"
@@ -1308,7 +1312,52 @@ class MainActivity : Activity() {
             layoutParams = LinearLayout.LayoutParams(dp(40), LinearLayout.LayoutParams.WRAP_CONTENT)
             setOnClickListener { closeCloud() }
         }
-        bar.addView(backB); bar.addView(urlEt); bar.addView(goB); bar.addView(kbB); bar.addView(xB)
+        bar.addView(backB); bar.addView(urlEt); bar.addView(goB)
+        val rB = Button(this).apply {
+            text = "\u21bb"
+            setTextColor(colTextMain)
+            background = tabBg(false)
+            minWidth = 0; minimumWidth = 0; minHeight = 0; minimumHeight = 0
+            setPadding(dp(4), dp(6), dp(4), dp(6))
+            layoutParams = LinearLayout.LayoutParams(dp(40), LinearLayout.LayoutParams.WRAP_CONTENT)
+            setOnClickListener {
+                cloudStatusTv?.text = "menyambung ulang\u2026"
+                cloudWeb?.evaluateJavascript("if (window.__cloudReconnect) { window.__cloudReconnect(); }", null)
+            }
+        }
+        bar.addView(rB); bar.addView(kbB); bar.addView(xB)
+        val catcher = EditText(this).apply {
+            layoutParams = LinearLayout.LayoutParams(dp(1), dp(1))
+            setTextColor(Color.TRANSPARENT)
+            setBackgroundColor(Color.TRANSPARENT)
+            setSingleLine(true)
+            inputType = android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+            imeOptions = EditorInfo.IME_ACTION_GO
+            alpha = 0f
+        }
+        bar.addView(catcher)
+        cloudKeys = catcher
+        catcher.addTextChangedListener(object : TextWatcher {
+            override fun afterTextChanged(s: Editable?) { }
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) { }
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {
+                if (!cloudDirect) return
+                val nt = s?.toString() ?: ""
+                var pp = 0
+                val maxP = minOf(cloudShadow.length, nt.length)
+                while (pp < maxP && cloudShadow[pp] == nt[pp]) pp++
+                var bs = cloudShadow.length - pp
+                while (bs > 0) { cloudWeb?.evaluateJavascript("CB.key('Backspace')", null); bs-- }
+                if (nt.length > pp) cloudWeb?.evaluateJavascript("CB.typeText(" + org.json.JSONObject.quote(nt.substring(pp)) + ")", null)
+                cloudShadow = nt
+            }
+        })
+        catcher.setOnEditorActionListener { _, actionId, _ ->
+            if (actionId == EditorInfo.IME_ACTION_GO || actionId == EditorInfo.IME_ACTION_DONE || actionId == EditorInfo.IME_ACTION_SEARCH) {
+                cloudWeb?.evaluateJavascript("CB.key('Enter')", null)
+                true
+            } else false
+        }
         col.addView(bar)
         val st = TextView(this).apply {
             text = "Mode Cloud"
@@ -1348,9 +1397,34 @@ class MainActivity : Activity() {
 
     private fun closeCloud() {
         cloudOn = false
+        if (cloudDirect) {
+            cloudDirect = false
+            try {
+                val imm2 = getSystemService(Context.INPUT_METHOD_SERVICE) as android.view.inputmethod.InputMethodManager
+                imm2.hideSoftInputFromWindow(cloudKeys?.windowToken, 0)
+            } catch (e: Exception) { }
+        }
         cloudWeb?.evaluateJavascript("CB.disconnect()", null)
         cloudOverlay?.visibility = View.GONE
         Toast.makeText(this, "Mode Cloud OFF", Toast.LENGTH_SHORT).show()
+    }
+
+    private fun toggleDirectKeyboard() {
+        val k = cloudKeys
+        if (k == null) { showCloudTypeDialog(); return }
+        val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as android.view.inputmethod.InputMethodManager
+        if (!cloudDirect) {
+            cloudDirect = true
+            cloudShadow = ""
+            k.setText("")
+            k.requestFocus()
+            imm.showSoftInput(k, android.view.inputmethod.InputMethodManager.SHOW_IMPLICIT)
+            Toast.makeText(this, "Keyboard langsung ON \u2014 ketik kayak biasa, teks masuk live ke halaman cloud. Tap \u2328 lagi buat matiin, tahan \u2328 buat cara lama.", Toast.LENGTH_LONG).show()
+        } else {
+            cloudDirect = false
+            imm.hideSoftInputFromWindow(k.windowToken, 0)
+            Toast.makeText(this, "Keyboard langsung OFF", Toast.LENGTH_SHORT).show()
+        }
     }
 
     private fun cloudGo() {
