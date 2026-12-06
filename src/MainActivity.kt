@@ -1264,12 +1264,16 @@ class MainActivity : Activity() {
             setOnClickListener { cloudWeb?.evaluateJavascript("CB.back()", null) }
         }
         val urlEt = EditText(this).apply {
-            hint = "alamat situs…"
+            hint = "Ketik alamat situs, lalu pencet Go"
+            setHintTextColor(colTextDim)
             setSingleLine(true)
             inputType = android.text.InputType.TYPE_TEXT_VARIATION_URI
             imeOptions = EditorInfo.IME_ACTION_GO
             setTextColor(colTextMain)
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            background = pillBg()
+            setPadding(dp(14), dp(8), dp(14), dp(8))
+            textSize = 14f
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { setMargins(dp(4), 0, dp(4), 0) }
             setOnEditorActionListener { _, actionId, _ ->
                 if (actionId == EditorInfo.IME_ACTION_GO) { cloudGo(); clearFocus(); true } else false
             }
@@ -1309,7 +1313,9 @@ class MainActivity : Activity() {
         }
         col.addView(wv)
         overlay.addView(col)
-        container.addView(overlay)
+        var hostV: View? = container.parent as? View
+        while (hostV != null && hostV !is FrameLayout) hostV = hostV.parent as? View
+        if (hostV != null) (hostV as FrameLayout).addView(overlay) else container.addView(overlay)
         cloudOverlay = overlay
         cloudWeb = wv
         cloudUrlBar = urlEt
