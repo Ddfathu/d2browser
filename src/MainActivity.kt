@@ -1623,6 +1623,14 @@ class MainActivity : Activity() {
         } catch (e: Exception) {
             remoteStatus = "gagal start layanan: " + e.javaClass.simpleName
         }
+        // Biar loop relay nggak dibekukan Doze pas layar mati: minta izin
+        // abaikan optimasi baterai (sekali saja, sistem yang menampilkan).
+        try {
+            val pm = getSystemService(Context.POWER_SERVICE) as android.os.PowerManager
+            if (!pm.isIgnoringBatteryOptimizations(packageName)) {
+                startActivity(Intent(android.provider.Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, Uri.parse("package:" + packageName)))
+            }
+        } catch (e: Exception) { }
     }
 
     private fun stopRemote() {
@@ -2014,6 +2022,7 @@ class MainActivity : Activity() {
 class RemoteService : Service() {
     @Volatile private var running = false
     private var loopThread: Thread? = null
+    private var wakeLock: android.os.PowerManager.WakeLock? = null
     private val noUiSeen = mutableSetOf<String>()
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -2037,6 +2046,15 @@ class RemoteService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         startForeground(7, buildNotification())
+        // Jaga CPU tetap melek selama Remote ON: tanpa WakeLock, Doze
+        // menidurkan loop polling walau notifikasi layanan tetap tampil.
+        try {
+            val pm = getSystemService(Context.POWER_SERVICE) as android.os.PowerManager
+            if (wakeLock?.isHeld != true) {
+                wakeLock = pm.newWakeLock(android.os.PowerManager.PARTIAL_WAKE_LOCK, "d2browser:remote")
+                wakeLock?.acquire()
+            }
+        } catch (e: Exception) { }
         if (loopThread?.isAlive == true) return START_STICKY
         running = true
         loopThread = Thread { pollLoop() }
@@ -2047,6 +2065,8 @@ class RemoteService : Service() {
     override fun onDestroy() {
         running = false
         loopThread?.interrupt()
+        try { if (wakeLock?.isHeld == true) wakeLock?.release() } catch (e: Exception) { }
+        wakeLock = null
         super.onDestroy()
     }
 
@@ -2057,7 +2077,7 @@ class RemoteService : Service() {
     private fun httpGet(url: String): String {
         val conn = (java.net.URL(url).openConnection() as java.net.HttpURLConnection).apply {
             connectTimeout = 10000
-            readTimeout = 15000
+            readTimeout = 10000
             requestMethod = "GET"
         }
         return conn.inputStream.bufferedReader().readText()
