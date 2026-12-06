@@ -84,6 +84,7 @@ class MainActivity : Activity() {
         var loaded: Boolean = false
         var desktop: Boolean = false
         var lastUsed: Long = 0
+        var opener: Tab? = null
     }
     private val tabs = mutableListOf<Tab>()
     private var restoring = false
@@ -522,8 +523,10 @@ class MainActivity : Activity() {
                 // popup sehingga tab nyangkut kosong. Chromium yang
                 // menavigasikan WebView ini ke URL yang diklik.
                 val hitUrl = try { view?.hitTestResult?.extra } catch (e: Exception) { null }
-                createTab("", loadNow = false)
-                val newTab = tabs[tabs.size - 1]
+                val srcIdx = tabs.indexOfFirst { it.web == view }
+                val newTab = createTab("", loadNow = false,
+                    insertAt = if (srcIdx >= 0) srcIdx + 1 else -1,
+                    openerTab = tabs.getOrNull(srcIdx))
                 newTab.loaded = true
                 val transport = resultMsg.obj as WebView.WebViewTransport
                 transport.webView = newTab.web
@@ -557,7 +560,7 @@ class MainActivity : Activity() {
         web.setOnTouchListener { v, ev -> handlePull(v as WebView, ev); false }
     }
 
-    private fun createTab(url: String, loadNow: Boolean = true, desktop: Boolean = false) {
+    private fun createTab(url: String, loadNow: Boolean = true, desktop: Boolean = false, insertAt: Int = -1, openerTab: Tab? = null): Tab {
         val web = WebView(this).apply {
             layoutParams = FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT)
             visibility = View.GONE
@@ -593,9 +596,11 @@ class MainActivity : Activity() {
         val tab = Tab(web, box, titleBtn)
         tab.desktop = desktop
         tab.pendingUrl = url
-        tabs.add(tab)
-        container.addView(web)
-        tabStrip.addView(box)
+        tab.opener = openerTab
+        val pos = if (insertAt >= 0 && insertAt <= tabs.size) insertAt else tabs.size
+        tabs.add(pos, tab)
+        container.addView(web, minOf(pos, container.childCount))
+        tabStrip.addView(box, minOf(pos, tabStrip.childCount))
 
         wireWeb(tab)
         titleBtn.setOnClickListener { switchTab(tabs.indexOf(tab)) }
@@ -608,7 +613,8 @@ class MainActivity : Activity() {
             tab.title = hostOf(url)
             titleBtn.text = chipLabel(tab)
         }
-        switchTab(tabs.size - 1)
+        switchTab(pos)
+        return tab
     }
 
     private fun unloadTab(t: Tab) {
@@ -1423,9 +1429,21 @@ class MainActivity : Activity() {
     }
 
     override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
-        if (keyCode == KeyEvent.KEYCODE_BACK && active >= 0 && tabs[active].web.canGoBack()) {
-            tabs[active].web.goBack()
-            return true
+        if (keyCode == KeyEvent.KEYCODE_BACK && active >= 0) {
+            val t = tabs[active]
+            if (t.web.canGoBack()) {
+                t.web.goBack()
+                return true
+            }
+            // Gaya Chrome: tab yang lahir dari tab lain (klik link / popup
+            // iklan) dan belum punya riwayat \u2014 Back menutup tab ini dan
+            // kembali ke tab asalnya.
+            val op = t.opener
+            if (op != null && tabs.size > 1 && tabs.contains(op)) {
+                closeTab(active)
+                switchTab(tabs.indexOf(op))
+                return true
+            }
         }
         return super.onKeyDown(keyCode, event)
     }
