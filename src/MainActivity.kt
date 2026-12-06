@@ -1261,6 +1261,9 @@ class MainActivity : Activity() {
             text = "←"
             setTextColor(colTextMain)
             background = tabBg(false)
+            minWidth = 0; minimumWidth = 0; minHeight = 0; minimumHeight = 0
+            setPadding(dp(4), dp(6), dp(4), dp(6))
+            layoutParams = LinearLayout.LayoutParams(dp(40), LinearLayout.LayoutParams.WRAP_CONTENT)
             setOnClickListener { cloudWeb?.evaluateJavascript("CB.back()", null) }
         }
         val urlEt = EditText(this).apply {
@@ -1282,18 +1285,27 @@ class MainActivity : Activity() {
             text = "Go"
             setTextColor(colTextMain)
             background = tabBg(false)
+            minWidth = 0; minimumWidth = 0; minHeight = 0; minimumHeight = 0
+            setPadding(dp(4), dp(6), dp(4), dp(6))
+            setPadding(dp(12), dp(6), dp(12), dp(6))
             setOnClickListener { cloudGo() }
         }
         val kbB = Button(this).apply {
             text = "⌨"
             setTextColor(colTextMain)
             background = tabBg(false)
+            minWidth = 0; minimumWidth = 0; minHeight = 0; minimumHeight = 0
+            setPadding(dp(4), dp(6), dp(4), dp(6))
+            layoutParams = LinearLayout.LayoutParams(dp(44), LinearLayout.LayoutParams.WRAP_CONTENT)
             setOnClickListener { showCloudTypeDialog() }
         }
         val xB = Button(this).apply {
             text = "✕"
             setTextColor(colTextMain)
             background = tabBg(false)
+            minWidth = 0; minimumWidth = 0; minHeight = 0; minimumHeight = 0
+            setPadding(dp(4), dp(6), dp(4), dp(6))
+            layoutParams = LinearLayout.LayoutParams(dp(40), LinearLayout.LayoutParams.WRAP_CONTENT)
             setOnClickListener { closeCloud() }
         }
         bar.addView(backB); bar.addView(urlEt); bar.addView(goB); bar.addView(kbB); bar.addView(xB)
