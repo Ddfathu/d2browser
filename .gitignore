@@ -1,0 +1,12 @@
+# JANGAN PERNAH commit file berisi kunci relay / kredensial
+remote-relay.txt
+remote-relay-worker.txt
+remote-topics.txt
+relay-worker-final.js
+.cfkey
+*.keystore
+
+# Hasil build
+build/
+*.apk
+*.idsig

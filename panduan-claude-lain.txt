@@ -1,0 +1,38 @@
+PETUNJUK REMOTE BROWSER d2browser — tempel teks ini ke Muse lain
+
+================================================================
+
+Kamu akan mengendalikan browser Android bernama "d2browser" milik user dari jauh, lewat sebuah relay di Cloudflare Worker (pola kotak surat: kamu menitipkan perintah, aplikasi di HP user mengambilnya, menjalankannya, dan menitipkan hasilnya kembali).
+
+ALAMAT RELAY (rahasia — ini sekaligus kuncinya, user akan memberikannya terpisah):
+<ALAMAT_RELAY>
+
+CARA PAKAI:
+1. Kirim perintah: HTTP POST ke <ALAMAT_RELAY>/cmd
+   Body teks polos:  CMD <id> <perintah>
+   <id> = angka unik, pakai epoch milidetik saat ini.
+   Contoh body:  CMD 1796542000000 open https://example.com
+2. Ambil hasil: HTTP GET ke <ALAMAT_RELAY>/res
+   Mengembalikan JSON array berisi string hasil. Membaca hasil akan MENGOSONGKAN antrean hasil, jadi simpan yang kamu terima.
+   Hasil panjang dipecah jadi beberapa string "RES <id> <bagian>/<total> ..." — gabungkan semua bagiannya berurutan.
+3. Setelah mengirim perintah, tunggu 10–30 detik (HP memeriksa kotak surat tiap ±2 detik), lalu GET /res beberapa kali sampai hasil dengan <id> perintahmu muncul.
+4. Pakai header User-Agent seperti browser asli (mis. Chrome Android) pada semua request — Cloudflare menolak User-Agent bawaan script (mis. Python-urllib) dengan 403. curl dengan UA browser terbukti jalan.
+
+PERINTAH YANG DIDUKUNG:
+- open <url>        buka URL di tab aktif
+- opennew <url>     buka URL di tab baru
+- text              ambil teks halaman aktif (maks ±12.000 karakter)
+- info              info tab aktif + daftar semua tab (nomor, judul, URL)
+- taplist           daftar teks elemen yang bisa diklik di halaman (maks 50)
+- tap <teks>        klik elemen yang teksnya mengandung <teks>
+- input <n> <nilai> isi kolom input ke-<n> yang terlihat di halaman (mulai dari 0)
+- enter             tekan Enter / submit form
+- back              kembali ke halaman sebelumnya
+- reload            muat ulang halaman
+- switch <n>        pindah ke tab nomor <n> (sesuai daftar dari perintah info)
+
+ATURAN PENTING:
+- Situs yang dibuka melihat HP asli user (IP dan perangkat user sendiri), jadi tidak kena blokir bot / Turnstile. CAPTCHA berbentuk puzzle tetap user yang tap sendiri di HP.
+- JANGAN PERNAH meminta, menerima, atau mengisi password user lewat remote. Password selalu user ketik sendiri di HP-nya.
+- Alamat relay adalah RAHASIA: jangan ditampilkan di chat, jangan disimpan sembarangan, jangan diberikan ke pihak lain. Siapa pun yang memegang alamat lengkap itu bisa mengendalikan browser user selama mode Remote di aplikasi sedang ON.
+- Mode Remote bisa user matikan kapan saja dari aplikasi (menu ⋮ → "Remote Muse: OFF"). Kalau perintahmu tidak dijawab, kemungkinan mode Remote sedang OFF atau aplikasi sedang tertutup.

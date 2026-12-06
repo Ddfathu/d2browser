@@ -1,0 +1,1322 @@
+package com.dfathu.webmini
+
+import android.app.Activity
+import android.app.AlertDialog
+import android.content.SharedPreferences
+import android.util.Base64
+import android.app.role.RoleManager
+import android.content.Context
+import android.content.Intent
+import android.content.res.ColorStateList
+import android.graphics.Bitmap
+import android.graphics.Color
+import android.graphics.drawable.GradientDrawable
+import android.net.Uri
+import android.os.Build
+import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.provider.Settings
+import android.text.Editable
+import android.text.TextWatcher
+import android.view.KeyEvent
+import android.view.View
+import android.view.inputmethod.EditorInfo
+import android.webkit.CookieManager
+import android.webkit.WebChromeClient
+import android.webkit.WebSettings
+import android.webkit.WebView
+import android.webkit.WebViewClient
+import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
+import android.widget.Button
+import android.widget.EditText
+import android.widget.FrameLayout
+import android.widget.HorizontalScrollView
+import android.widget.LinearLayout
+import android.widget.PopupMenu
+import android.widget.ProgressBar
+import android.widget.TextView
+import android.widget.Toast
+
+class MainActivity : Activity() {
+    private lateinit var urlBar: EditText
+    private lateinit var progress: ProgressBar
+    private lateinit var tabStrip: LinearLayout
+    private lateinit var container: FrameLayout
+    private lateinit var topBar: LinearLayout
+    private lateinit var stripRow: LinearLayout
+    private lateinit var exitFsBtn: Button
+    private var fullscreen = false
+    private lateinit var pullIndicator: TextView
+    private var pullStartY = -1f
+    private var pullStartX = -1f
+    private var pullTriggered = false
+    private var devMode = false
+    @Volatile private var desktopFetchStatus = "belum jalan"
+    private val defaultRelay = "https://worker-kamu.workers.dev/wm/GANTI_DENGAN_KUNCI_RAHASIA_KAMU"
+    private fun relayBase(): String {
+        val v = if (::prefs.isInitialized) (prefs.getString("remote_base", "") ?: "").trim().trimEnd('/') else ""
+        return if (v.isNotEmpty()) v else defaultRelay
+    }
+    @Volatile private var remoteOn = false
+    @Volatile private var remoteStatus = "off"
+    @Volatile private var remoteLastId = ""
+    private var remoteThread: Thread? = null
+    private val remoteSeen = mutableSetOf<String>()
+    private lateinit var prefs: SharedPreferences
+
+    private inner class Tab(val web: WebView, val box: LinearLayout, val titleBtn: Button) {
+        var title: String = "Tab"
+        var pendingUrl: String = ""
+        var thumb: Bitmap? = null
+        var keepAlive: Boolean = false
+        var loaded: Boolean = false
+        var desktop: Boolean = false
+    }
+    private val tabs = mutableListOf<Tab>()
+    private var restoring = false
+    private var active = -1
+
+    private val chromeUA = "Mozilla/5.0 (Linux; Android 14; POCO C75) AppleWebKit/537.36 (KHTML, like Gecko) d2browser/141.0.7390.122 Mobile Safari/537.36"
+    private val desktopUA = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) d2browser/141.0.0.0 Safari/537.36"
+    private var lightTheme = false
+    private var urlAllSelected = false
+    private lateinit var topNewBtn: Button
+    private lateinit var topReloadBtn: Button
+    private lateinit var topMenuBtn: Button
+    private lateinit var topGridBtn: Button
+    private var gridOverlay: FrameLayout? = null
+    private val colBar: Int get() = if (lightTheme) Color.rgb(255, 255, 255) else Color.rgb(32, 33, 36)
+    private val colPill: Int get() = if (lightTheme) Color.rgb(241, 243, 244) else Color.rgb(48, 49, 52)
+    private val colTabOn: Int get() = if (lightTheme) Color.rgb(232, 234, 237) else Color.rgb(60, 64, 67)
+    private val colTextDim: Int get() = if (lightTheme) Color.rgb(95, 99, 104) else Color.rgb(154, 160, 166)
+    private val colTextMain: Int get() = if (lightTheme) Color.rgb(32, 33, 36) else Color.WHITE
+    private val colBlue: Int get() = if (lightTheme) Color.rgb(26, 115, 232) else Color.rgb(138, 180, 248)
+
+    private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
+    private fun pillBg(): GradientDrawable = GradientDrawable().apply {
+        shape = GradientDrawable.RECTANGLE
+        cornerRadius = dp(24).toFloat()
+        setColor(colPill)
+    }
+    private fun tabBg(on: Boolean): GradientDrawable = GradientDrawable().apply {
+        shape = GradientDrawable.RECTANGLE
+        cornerRadii = floatArrayOf(dp(12).toFloat(), dp(12).toFloat(), dp(12).toFloat(), dp(12).toFloat(), 0f, 0f, 0f, 0f)
+        setColor(if (on) colTabOn else colBar)
+    }
+    private fun gridBtnBg(): GradientDrawable = GradientDrawable().apply {
+        shape = GradientDrawable.RECTANGLE
+        cornerRadius = dp(9).toFloat()
+        setColor(Color.TRANSPARENT)
+        setStroke(dp(2), colTextMain)
+    }
+    private fun barBtn(txt: String): Button = Button(this).apply {
+        text = txt
+        setTextColor(colTextMain)
+        setBackgroundColor(Color.TRANSPARENT)
+        textSize = 24f
+        setPadding(dp(10), dp(4), dp(10), dp(4))
+        minWidth = dp(48)
+        minimumWidth = dp(48)
+        minHeight = dp(48)
+        minimumHeight = dp(48)
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        prefs = getSharedPreferences("webmini", Context.MODE_PRIVATE)
+        lightTheme = prefs.getBoolean("light_theme", false)
+        if (lightTheme) setTheme(android.R.style.Theme_Material_Light_NoActionBar)
+        window.statusBarColor = colBar
+        window.navigationBarColor = colBar
+
+        val outer = FrameLayout(this)
+        val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        outer.addView(root)
+
+        topBar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setBackgroundColor(colBar)
+            setPadding(dp(8), dp(6), dp(4), dp(6))
+            gravity = android.view.Gravity.CENTER_VERTICAL
+        }
+        urlBar = EditText(this).apply {
+            hint = "Telusuri atau ketik alamat web"
+            setHintTextColor(colTextDim)
+            setTextColor(colTextMain)
+            setSingleLine(true)
+            imeOptions = EditorInfo.IME_ACTION_GO
+            background = pillBg()
+            setPadding(dp(16), dp(8), dp(16), dp(8))
+            textSize = 15f
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        val reloadBtn = barBtn("⟳")
+        val menuBtn = barBtn("⋮")
+        val gridBtn = barBtn("1").apply {
+            textSize = 14f
+            setTypeface(null, android.graphics.Typeface.BOLD)
+            background = gridBtnBg()
+            minWidth = 0
+            minimumWidth = 0
+            minHeight = 0
+            minimumHeight = 0
+            setPadding(0, 0, 0, 0)
+            layoutParams = LinearLayout.LayoutParams(dp(36), dp(36)).apply { setMargins(dp(6), 0, 0, 0) }
+        }
+        topGridBtn = gridBtn
+        gridBtn.setOnClickListener { showTabGrid() }
+        val newBtn = barBtn("+")
+        newBtn.textSize = 28f
+        topNewBtn = newBtn; topReloadBtn = reloadBtn; topMenuBtn = menuBtn
+        topBar.addView(urlBar); topBar.addView(gridBtn); topBar.addView(newBtn); topBar.addView(reloadBtn); topBar.addView(menuBtn)
+        root.addView(topBar)
+
+        stripRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setBackgroundColor(colBar)
+            gravity = android.view.Gravity.CENTER_VERTICAL
+        }
+        val scroll = HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        tabStrip = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        scroll.addView(tabStrip)
+        stripRow.addView(scroll)
+        root.addView(stripRow)
+
+        progress = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
+            max = 100
+            progressTintList = ColorStateList.valueOf(colBlue)
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(3))
+            visibility = View.GONE
+        }
+        root.addView(progress)
+
+        container = FrameLayout(this).apply {
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f)
+        }
+        root.addView(container)
+
+        exitFsBtn = Button(this).apply {
+            text = "✕"
+            setTextColor(Color.WHITE)
+            alpha = 0.55f
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(Color.BLACK)
+            }
+            visibility = View.GONE
+            val lp = FrameLayout.LayoutParams(dp(44), dp(44))
+            lp.gravity = android.view.Gravity.TOP or android.view.Gravity.END
+            lp.setMargins(0, dp(10), dp(10), 0)
+            layoutParams = lp
+        }
+        outer.addView(exitFsBtn)
+        pullIndicator = TextView(this).apply {
+            text = "↓ Tarik buat muat ulang"
+            setTextColor(Color.WHITE)
+            textSize = 13f
+            setPadding(dp(16), dp(8), dp(16), dp(8))
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = dp(20).toFloat()
+                setColor(Color.rgb(60, 64, 67))
+            }
+            visibility = View.GONE
+            val lp = FrameLayout.LayoutParams(FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT)
+            lp.gravity = android.view.Gravity.TOP or android.view.Gravity.CENTER_HORIZONTAL
+            lp.setMargins(0, dp(12), 0, 0)
+            layoutParams = lp
+        }
+        outer.addView(pullIndicator)
+        setContentView(outer)
+
+        CookieManager.getInstance().setAcceptCookie(true)
+        prefs = getSharedPreferences("webmini", Context.MODE_PRIVATE)
+        devMode = prefs.getBoolean("dev_mode", false)
+        if (prefs.getBoolean("remote_on", false)) startRemote()
+
+        val go = {
+            var u = urlBar.text.toString().trim()
+            if (u.isNotEmpty() && active >= 0) {
+                if (!u.startsWith("http://") && !u.startsWith("https://")) {
+                    u = if (u.contains(".") && !u.contains(" ")) "https://$u"
+                        else "https://www.google.com/search?q=" + java.net.URLEncoder.encode(u, "UTF-8")
+                }
+                tabs[active].web.loadUrl(u)
+            }
+        }
+        goBtnSetup(go)
+        urlBar.setOnClickListener {
+            if (!urlAllSelected) {
+                urlBar.selectAll()
+                urlAllSelected = true
+            } else {
+                urlAllSelected = false
+            }
+        }
+        urlBar.onFocusChangeListener = View.OnFocusChangeListener { _, hasFocus ->
+            if (hasFocus) urlBar.post {
+                if (!urlAllSelected) {
+                    urlBar.selectAll()
+                    urlAllSelected = true
+                }
+            }
+            val vis = if (hasFocus) View.GONE else View.VISIBLE
+            gridBtn.visibility = vis
+            newBtn.visibility = vis
+            reloadBtn.visibility = vis
+            menuBtn.visibility = vis
+        }
+        urlBar.addTextChangedListener(object : TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
+            override fun onTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
+            override fun afterTextChanged(s: Editable?) {
+                if (!(urlBar.selectionStart == 0 && urlBar.selectionEnd == (s?.length ?: 0))) urlAllSelected = false
+            }
+        })
+        reloadBtn.setOnClickListener { if (active >= 0) tabs[active].web.reload() }
+        newBtn.setOnClickListener { createTab("https://www.google.com") }
+        exitFsBtn.setOnClickListener { setFullscreen(false) }
+        menuBtn.setOnClickListener { showMenu(it) }
+
+        val incoming = incomingUrl(intent)
+        val savedRaw = prefs.getString("tabs_urls", "") ?: ""
+        val savedUrls = if (savedRaw.isBlank()) emptyList() else savedRaw.split("\n").filter { it.isNotBlank() }
+        if (savedUrls.isNotEmpty()) {
+            val ka = (prefs.getString("tabs_keepalive", "") ?: "").split("\n")
+            val dk = (prefs.getString("tabs_desktop", "") ?: "").split("\n")
+            val actIdx = prefs.getInt("tabs_active", 0).coerceIn(0, savedUrls.size - 1)
+            restoring = true
+            savedUrls.take(8).forEachIndexed { idx, u ->
+                val wantLoad = idx == actIdx || ka.getOrNull(idx) == "1"
+                createTab(u, wantLoad, dk.getOrNull(idx) == "1")
+                if (ka.getOrNull(idx) == "1") {
+                    val t = tabs[tabs.size - 1]
+                    t.keepAlive = true
+                    t.titleBtn.text = chipLabel(t)
+                    t.web.onResume()
+                }
+            }
+            restoring = false
+            switchTab(actIdx.coerceIn(0, tabs.size - 1))
+            if (incoming != null) createTab(incoming)
+        } else {
+            createTab(incoming ?: "https://railway.com/login")
+        }
+    }
+
+    private fun goBtnSetup(go: () -> Unit) {
+        urlBar.setOnEditorActionListener { _, actionId, _ ->
+            if (actionId == EditorInfo.IME_ACTION_GO) { go(); urlBar.clearFocus(); true } else false
+        }
+    }
+
+    private fun incomingUrl(i: Intent?): String? {
+        if (i?.action == Intent.ACTION_VIEW) {
+            val d: Uri? = i.data
+            if (d != null && (d.scheme == "http" || d.scheme == "https")) return d.toString()
+        }
+        return null
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        val u = incomingUrl(intent)
+        if (u != null) createTab(u)
+    }
+
+    private fun showMenu(anchor: View) {
+        val menu = PopupMenu(this, anchor)
+        menu.menu.add(0, 1, 0, "Tab baru")
+        menu.menu.add(0, 2, 0, "Muat ulang")
+        menu.menu.add(0, 3, 0, "Maju →")
+        menu.menu.add(0, 4, 0, if (fullscreen) "Keluar layar penuh" else "Layar penuh")
+        menu.menu.add(0, 5, 0, "Jadikan browser default")
+        menu.menu.add(0, 6, 0, "Beranda (Railway)")
+        menu.menu.add(0, 7, 0, "Mode Developer (Eruda): " + if (devMode) "ON" else "OFF")
+        menu.menu.add(0, 8, 0, "Jalankan JS / Console")
+        menu.menu.add(0, 9, 0, "UserScript")
+        menu.menu.add(0, 10, 0, "Mode Desktop (tab ini): " + if (tabs.getOrNull(active)?.desktop == true) "ON" else "OFF")
+        menu.menu.add(0, 11, 0, "Lihat Sumber Halaman")
+        menu.menu.add(0, 12, 0, "Tema: " + if (lightTheme) "Terang" else "Gelap")
+        menu.menu.add(0, 13, 0, "Debug desktop: " + desktopFetchStatus)
+        menu.menu.add(0, 14, 0, "Remote Muse: " + if (remoteOn) "ON" else "OFF")
+        menu.menu.add(0, 15, 0, "Status remote: " + remoteStatus)
+        menu.menu.add(0, 16, 0, "Ganti Server Remote…")
+        menu.setOnMenuItemClickListener { item ->
+            when (item.itemId) {
+                1 -> createTab("https://www.google.com")
+                2 -> if (active >= 0) tabs[active].web.reload()
+                3 -> if (active >= 0 && tabs[active].web.canGoForward()) tabs[active].web.goForward()
+                4 -> setFullscreen(!fullscreen)
+                5 -> requestDefaultBrowser()
+                6 -> if (active >= 0) tabs[active].web.loadUrl("https://railway.com/login")
+                7 -> {
+                    devMode = !devMode
+                    prefs.edit().putBoolean("dev_mode", devMode).apply()
+                    if (active >= 0) tabs[active].web.reload()
+                    Toast.makeText(this, "Mode Developer " + if (devMode) "ON — muat ulang halaman" else "OFF", Toast.LENGTH_SHORT).show()
+                }
+                8 -> runJsDialog()
+                9 -> userScriptDialog()
+                13 -> {
+                    Toast.makeText(this, desktopFetchStatus, Toast.LENGTH_LONG).show()
+                }
+                14 -> {
+                    if (remoteOn) {
+                        stopRemote()
+                        prefs.edit().putBoolean("remote_on", false).apply()
+                        Toast.makeText(this, "Remote Muse OFF", Toast.LENGTH_SHORT).show()
+                    } else {
+                        prefs.edit().putBoolean("remote_on", true).apply()
+                        startRemote()
+                        Toast.makeText(this, "Remote Muse ON", Toast.LENGTH_SHORT).show()
+                    }
+                }
+                15 -> {
+                    Toast.makeText(this, "Remote: " + remoteStatus, Toast.LENGTH_LONG).show()
+                }
+                16 -> {
+                    showRemoteServerDialog()
+                }
+                10 -> {
+                    val t = tabs.getOrNull(active)
+                    if (t != null) {
+                        t.desktop = !t.desktop
+                        if (t.desktop) t.web.clearCache(true)
+                        applyUA(t)
+                        saveTabs()
+                        Toast.makeText(this, "Mode Desktop tab ini " + if (t.desktop) "ON" else "OFF", Toast.LENGTH_SHORT).show()
+                    }
+                }
+                11 -> {
+                    val u = if (active >= 0) tabs[active].web.url else null
+                    if (u != null && !u.startsWith("view-source:")) createTab("view-source:$u")
+                }
+                12 -> {
+                    lightTheme = !lightTheme
+                    prefs.edit().putBoolean("light_theme", lightTheme).apply()
+                    applyTheme()
+                    Toast.makeText(this, "Tema " + if (lightTheme) "Terang" else "Gelap", Toast.LENGTH_SHORT).show()
+                    saveTabs()
+                    recreate()
+                }
+            }
+            true
+        }
+        menu.show()
+    }
+
+    private fun setFullscreen(on: Boolean) {
+        fullscreen = on
+        val vis = if (on) View.GONE else View.VISIBLE
+        topBar.visibility = vis
+        stripRow.visibility = vis
+        exitFsBtn.visibility = if (on) View.VISIBLE else View.GONE
+        window.decorView.systemUiVisibility = if (on)
+            (View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY or View.SYSTEM_UI_FLAG_FULLSCREEN or View.SYSTEM_UI_FLAG_HIDE_NAVIGATION or View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN or View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION)
+        else View.SYSTEM_UI_FLAG_VISIBLE
+    }
+
+    private fun requestDefaultBrowser() {
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                val rm = getSystemService(Context.ROLE_SERVICE) as RoleManager
+                if (rm.isRoleAvailable(RoleManager.ROLE_BROWSER) && !rm.isRoleHeld(RoleManager.ROLE_BROWSER)) {
+                    @Suppress("DEPRECATION")
+                    startActivityForResult(rm.createRequestRoleIntent(RoleManager.ROLE_BROWSER), 77)
+                    return
+                }
+            }
+            startActivity(Intent(Settings.ACTION_MANAGE_DEFAULT_APPS_SETTINGS))
+        } catch (e: Exception) {
+            Toast.makeText(this, "Buka Setelan HP → Aplikasi default → Browser", Toast.LENGTH_LONG).show()
+        }
+    }
+
+    private fun createTab(url: String, loadNow: Boolean = true, desktop: Boolean = false) {
+        if (tabs.size >= 8) {
+            Toast.makeText(this, "Maksimal 8 tab", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val web = WebView(this).apply {
+            layoutParams = FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT)
+            visibility = View.GONE
+        }
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = android.view.Gravity.CENTER_VERTICAL
+            setPadding(dp(8), dp(1), dp(1), dp(1))
+        }
+        val titleBtn = Button(this).apply {
+            text = "Tab baru"
+            setTextColor(colTextMain)
+            setBackgroundColor(Color.TRANSPARENT)
+            textSize = 11f
+            minWidth = 0
+            minimumWidth = 0
+            minHeight = 0
+            minimumHeight = 0
+            setPadding(dp(2), dp(3), dp(2), dp(3))
+        }
+        val closeBtn = Button(this).apply {
+            text = "✕"
+            setTextColor(colTextDim)
+            setBackgroundColor(Color.TRANSPARENT)
+            textSize = 11f
+            minWidth = 0
+            minimumWidth = 0
+            minHeight = 0
+            minimumHeight = 0
+            setPadding(dp(4), dp(3), dp(4), dp(3))
+        }
+        box.addView(titleBtn); box.addView(closeBtn)
+        val tab = Tab(web, box, titleBtn)
+        tab.desktop = desktop
+        tab.pendingUrl = url
+        tabs.add(tab)
+        container.addView(web)
+        tabStrip.addView(box)
+
+        CookieManager.getInstance().setAcceptThirdPartyCookies(web, true)
+        web.settings.apply {
+            javaScriptEnabled = true
+            setSupportMultipleWindows(true)
+            javaScriptCanOpenWindowsAutomatically = true
+            domStorageEnabled = true
+            databaseEnabled = true
+            loadWithOverviewMode = true
+            useWideViewPort = true
+            builtInZoomControls = true
+            displayZoomControls = false
+            mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
+            userAgentString = if (tab.desktop) desktopUA else chromeUA
+        }
+        web.webViewClient = object : WebViewClient() {
+            override fun shouldInterceptRequest(view: WebView?, request: WebResourceRequest?): WebResourceResponse? {
+                if (!tab.desktop || request == null || !request.isForMainFrame) return null
+                if (request.method != "GET") return null
+                val u = request.url?.toString() ?: return null
+                if (!u.startsWith("http")) return null
+                return try {
+                    fetchDesktopHtml(u, request.requestHeaders)
+                } catch (e: Exception) {
+                    desktopFetchStatus = "fetch: error " + e.javaClass.simpleName + " " + (e.message ?: "").take(40)
+                    null
+                }
+            }
+
+            override fun onPageStarted(view: WebView?, u: String?, favicon: Bitmap?) {
+                if (u != null) { tab.pendingUrl = u; saveTabs() }
+                if (tabs.getOrNull(active)?.web == view) {
+                    if (u != null) urlBar.setText(u)
+                    progress.visibility = View.VISIBLE
+                }
+            }
+            override fun onPageFinished(view: WebView?, u: String?) {
+                if (tabs.getOrNull(active)?.web == view) progress.visibility = View.GONE
+                if (view != null && u != null) injectHelpers(view, u)
+                if (view != null && tab.desktop) forceDesktopViewport(view)
+                captureThumb(tab)
+            }
+        }
+        web.webChromeClient = object : WebChromeClient() {
+            override fun onCreateWindow(view: WebView?, isDialog: Boolean, isUserGesture: Boolean, resultMsg: android.os.Message?): Boolean {
+                if (resultMsg == null) return false
+                if (tabs.size >= 8) {
+                    Toast.makeText(this@MainActivity, "Tab penuh (maks 8)", Toast.LENGTH_SHORT).show()
+                    return false
+                }
+                createTab("about:blank")
+                val transport = resultMsg.obj as WebView.WebViewTransport
+                transport.webView = tabs[tabs.size - 1].web
+                resultMsg.sendToTarget()
+                return true
+            }
+            override fun onCloseWindow(window: WebView?) {
+                val idx = tabs.indexOfFirst { it.web == window }
+                if (idx >= 0) closeTab(idx)
+            }
+            override fun onProgressChanged(view: WebView?, newProgress: Int) {
+                if (tabs.getOrNull(active)?.web == view) progress.progress = newProgress
+            }
+            override fun onReceivedTitle(view: WebView?, title: String?) {
+                if (!title.isNullOrBlank()) {
+                    tab.title = title
+                    titleBtn.text = chipLabel(tab)
+                }
+            }
+        }
+        web.setOnTouchListener { v, ev -> handlePull(v as WebView, ev); false }
+        titleBtn.setOnClickListener { switchTab(tabs.indexOf(tab)) }
+        titleBtn.setOnLongClickListener { setKeepAlive(tab, !tab.keepAlive); true }
+        closeBtn.setOnClickListener { closeTab(tabs.indexOf(tab)) }
+        if (loadNow) {
+            tab.loaded = true
+            web.loadUrl(url)
+        } else {
+            tab.title = hostOf(url)
+            titleBtn.text = chipLabel(tab)
+        }
+        switchTab(tabs.size - 1)
+    }
+
+    private fun switchTab(i: Int) {
+        if (i < 0 || i >= tabs.size) return
+        if (active >= 0 && active != i && active < tabs.size) captureThumb(tabs[active])
+        if (!restoring && !tabs[i].loaded && tabs[i].pendingUrl.isNotBlank()) {
+            tabs[i].loaded = true
+            tabs[i].web.loadUrl(tabs[i].pendingUrl)
+        }
+        active = i
+        tabs.forEachIndexed { j, t ->
+            t.web.visibility = if (j == i) View.VISIBLE else View.GONE
+            if (j == i) t.web.onResume() else if (!t.keepAlive) t.web.onPause()
+            t.box.background = tabBg(j == i)
+            t.titleBtn.setTextColor(if (j == i) colTextMain else colTextDim)
+        }
+        if (::topGridBtn.isInitialized) topGridBtn.text = tabs.size.toString()
+        val u = tabs[i].web.url
+        if (u != null) urlBar.setText(u)
+        saveTabs()
+    }
+
+    private fun closeTab(i: Int) {
+        if (i < 0 || i >= tabs.size) return
+        if (tabs.size <= 1) {
+            Toast.makeText(this, "Minimal 1 tab", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val t = tabs.removeAt(i)
+        container.removeView(t.web)
+        tabStrip.removeView(t.box)
+        t.web.destroy()
+        switchTab(minOf(i, tabs.size - 1))
+        saveTabs()
+    }
+
+
+    private fun injectHelpers(web: WebView, url: String) {
+        if (devMode) {
+            try {
+                val eruda = assets.open("eruda.js").bufferedReader().use { it.readText() }
+                web.evaluateJavascript(eruda + "\n;if(window.eruda){eruda.init();}", null)
+            } catch (e: Exception) { }
+        }
+        for (s in getUserScripts()) {
+            val parts = s.split("|", limit = 3)
+            if (parts.size == 3 && url.contains(parts[1])) {
+                try {
+                    val code = String(Base64.decode(parts[2], Base64.DEFAULT), Charsets.UTF_8)
+                    web.evaluateJavascript(code, null)
+                } catch (e: Exception) { }
+            }
+        }
+    }
+
+    private fun copyCookies(conn: java.net.HttpURLConnection, url: String) {
+        try {
+            val cm = CookieManager.getInstance()
+            for ((k, vs) in conn.headerFields) {
+                if (k != null && k.equals("Set-Cookie", ignoreCase = true)) {
+                    for (v in vs) cm.setCookie(url, v)
+                }
+            }
+            cm.flush()
+        } catch (e: Exception) { }
+    }
+
+    private fun fetchDesktopHtml(url: String, headers: Map<String, String>): WebResourceResponse? {
+        val conn = (java.net.URL(url).openConnection() as java.net.HttpURLConnection).apply {
+            instanceFollowRedirects = false
+            connectTimeout = 15000
+            readTimeout = 20000
+            requestMethod = "GET"
+            for ((k, v) in headers) {
+                if (!k.equals("Host", true) && !k.equals("Content-Length", true)) setRequestProperty(k, v)
+            }
+            setRequestProperty("Accept-Encoding", "identity")
+        }
+        val code = conn.responseCode
+        copyCookies(conn, url)
+        if (code in 300..399) desktopFetchStatus = "fetch: redirect $code"
+        if (code in 300..399) {
+            val loc = conn.getHeaderField("Location") ?: return null
+            val rh = HashMap<String, String>()
+            rh["Location"] = loc
+            val resp = WebResourceResponse("text/html", "utf-8", null)
+            resp.responseHeaders = rh
+            resp.setStatusCodeAndReasonPhrase(code, "Redirect")
+            return resp
+        }
+        if (code != 200) {
+            desktopFetchStatus = "fetch: HTTP $code — ditolak server, fallback biasa"
+            return null
+        }
+        val ctype = conn.contentType ?: return null
+        if (!ctype.contains("text/html", ignoreCase = true)) {
+            desktopFetchStatus = "fetch: bukan HTML"
+            return null
+        }
+        val charsetName = ctype.substringAfter("charset=", "").trim().ifEmpty { "utf-8" }
+        val cs = try { java.nio.charset.Charset.forName(charsetName) } catch (e: Exception) { Charsets.UTF_8 }
+        val raw = conn.inputStream.readBytes()
+        var html = String(raw, cs)
+        val metaRegex = Regex("<meta[^>]*name\\s*=\\s*[\"'`]?viewport[\"'`]?[^>]*>", RegexOption.IGNORE_CASE)
+        val replaced: String = if (metaRegex.containsMatchIn(html)) {
+            metaRegex.replace(html, "<meta name=\"viewport\" content=\"width=980\">")
+        } else {
+            html.replaceFirst(Regex("<head[^>]*>", RegexOption.IGNORE_CASE), "$0<meta name=\"viewport\" content=\"width=980\">")
+        }
+        if (replaced == html) {
+            desktopFetchStatus = "fetch: meta viewport tidak ketemu"
+            return null
+        }
+        desktopFetchStatus = "fetch: OK — lebar 980 + watchdog"
+        html = replaced
+        val metaTag = "<meta name=\"viewport\" content=\"width=980\">"
+        val watchdog = "<script>(function(){var W='width=980';function fix(){var ms=document.querySelectorAll('meta[name=viewport]');for(var i=0;i<ms.length;i++){if(ms[i].getAttribute('content')!==W)ms[i].setAttribute('content',W);}}fix();function start(){try{new MutationObserver(fix).observe(document.head,{childList:true,attributes:true,subtree:true});}catch(e){}}if(document.head)start();else document.addEventListener('DOMContentLoaded',start);var n=0;var iv=setInterval(function(){fix();if(++n>40)clearInterval(iv);},250);})();</script>"
+        if (html.contains(metaTag)) html = html.replace(metaTag, metaTag + watchdog)
+        val outHeaders = HashMap<String, String>()
+        for ((k, vs) in conn.headerFields) {
+            if (k == null) continue
+            if (k.equals("Content-Length", true) || k.equals("Content-Encoding", true) ||
+                k.equals("Set-Cookie", true) || k.equals("Transfer-Encoding", true)) continue
+            outHeaders[k] = vs.joinToString(", ")
+        }
+        val resp = WebResourceResponse("text/html", cs.name(), java.io.ByteArrayInputStream(html.toByteArray(cs)))
+        resp.responseHeaders = outHeaders
+        resp.setStatusCodeAndReasonPhrase(200, "OK")
+        return resp
+    }
+
+    private fun forceDesktopViewport(web: WebView) {
+        web.evaluateJavascript(
+            "(function(){var ms=document.querySelectorAll('meta[name=viewport]');if(ms.length===0){var m=document.createElement('meta');m.name='viewport';if(document.head)document.head.appendChild(m);ms=[m];}for(var i=0;i<ms.length;i++){ms[i].setAttribute('content','width=980');}})()",
+            null
+        )
+    }
+
+    private fun applyUA(t: Tab) {
+        t.web.settings.userAgentString = if (t.desktop) desktopUA else chromeUA
+        t.web.reload()
+    }
+
+    private fun getUserScripts(): List<String> {
+        val raw = prefs.getString("userscripts", "") ?: ""
+        return if (raw.isBlank()) emptyList() else raw.split("\n").filter { it.isNotBlank() }
+    }
+
+    private fun saveUserScripts(list: List<String>) {
+        prefs.edit().putString("userscripts", list.joinToString("\n")).apply()
+    }
+
+    private fun runJsDialog() {
+        if (active < 0) return
+        val input = EditText(this).apply {
+            hint = "Kode JavaScript, mis: document.title"
+            setText(prefs.getString("last_js", ""))
+            minLines = 3
+        }
+        val resultView = TextView(this).apply {
+            setPadding(dp(16), dp(8), dp(16), 0)
+            textSize = 13f
+        }
+        val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        box.addView(input); box.addView(resultView)
+        AlertDialog.Builder(this)
+            .setTitle("Jalankan JS di halaman ini")
+            .setView(box)
+            .setPositiveButton("Jalankan") { _, _ ->
+                val code = input.text.toString()
+                prefs.edit().putString("last_js", code).apply()
+                tabs[active].web.evaluateJavascript(code) { res ->
+                    Toast.makeText(this, "Hasil: " + (res ?: "null"), Toast.LENGTH_LONG).show()
+                }
+            }
+            .setNegativeButton("Tutup", null)
+            .show()
+    }
+
+    private fun userScriptDialog() {
+        val scripts = getUserScripts()
+        val names = scripts.map { it.split("|", limit = 3)[0] }.toTypedArray()
+        val b = AlertDialog.Builder(this).setTitle("UserScript (" + scripts.size + ") — tap buat hapus")
+        if (names.isEmpty()) b.setMessage("Belum ada. UserScript = kode JS yang otomatis jalan di situs tertentu, kayak ekstensi mini.")
+        else b.setItems(names) { _, which ->
+            val gone = scripts[which].split("|", limit = 3)[0]
+            saveUserScripts(scripts.filterIndexed { i, _ -> i != which })
+            Toast.makeText(this, "UserScript '$gone' dihapus", Toast.LENGTH_SHORT).show()
+        }
+        b.setPositiveButton("Tambah Baru") { _, _ -> addUserScriptDialog() }
+        b.setNegativeButton("Tutup", null)
+        b.show()
+    }
+
+    private fun addUserScriptDialog() {
+        val name = EditText(this).apply { hint = "Nama script" }
+        val match = EditText(this).apply { hint = "Cocokkan URL (sebagian teks), mis: railway.com" }
+        val code = EditText(this).apply { hint = "Kode JavaScript"; minLines = 4 }
+        val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        box.addView(name); box.addView(match); box.addView(code)
+        AlertDialog.Builder(this)
+            .setTitle("Tambah UserScript")
+            .setView(box)
+            .setPositiveButton("Simpan") { _, _ ->
+                val n = name.text.toString().trim()
+                val m = match.text.toString().trim()
+                val c = code.text.toString()
+                if (n.isNotEmpty() && m.isNotEmpty() && c.isNotBlank()) {
+                    val enc = Base64.encodeToString(c.toByteArray(Charsets.UTF_8), Base64.NO_WRAP)
+                    saveUserScripts(getUserScripts() + (n.replace("|", " ") + "|" + m.replace("|", " ") + "|" + enc))
+                    Toast.makeText(this, "UserScript '$n' kesimpen", Toast.LENGTH_SHORT).show()
+                } else Toast.makeText(this, "Isi semua kolomnya dulu", Toast.LENGTH_SHORT).show()
+            }
+            .setNegativeButton("Batal", null)
+            .show()
+    }
+
+
+    private var pullCheckInFlight = false
+    private var pullPendingY = -1f
+    private var pullPendingX = -1f
+
+    private fun requestTopCheck(web: WebView, x: Float, y: Float) {
+        if (pullCheckInFlight) return
+        pullCheckInFlight = true
+        pullPendingY = y
+        pullPendingX = x
+        val scale = if (web.scale > 0) web.scale else 1f
+        val cx = (x / scale).toInt()
+        val cy = (y / scale).toInt()
+        val js = "(function(x,y){var el=document.elementFromPoint(x,y);var n=el;while(n&&n!==document.documentElement){if(n.scrollTop>0)return 'not-top';n=n.parentElement;}if((document.scrollingElement&&document.scrollingElement.scrollTop>0)||window.scrollY>0)return 'not-top';return 'top';})(" + cx + "," + cy + ")"
+        web.evaluateJavascript(js) { v ->
+            pullCheckInFlight = false
+            if (pullStartY < 0f && v == "\"top\"") {
+                pullStartY = pullPendingY
+                pullStartX = pullPendingX
+            }
+        }
+    }
+
+    private fun handlePull(web: WebView, ev: android.view.MotionEvent) {
+        when (ev.actionMasked) {
+            android.view.MotionEvent.ACTION_DOWN -> {
+                pullStartY = -1f
+                pullTriggered = false
+                pullCheckInFlight = false
+                requestTopCheck(web, ev.x, ev.y)
+            }
+            android.view.MotionEvent.ACTION_MOVE -> {
+                if (pullStartY >= 0f && web.scrollY > 0) {
+                    pullStartY = -1f
+                    pullTriggered = false
+                    pullIndicator.visibility = View.GONE
+                }
+                if (pullStartY >= 0f) {
+                    val dy = ev.y - pullStartY
+                    val dx = kotlin.math.abs(ev.x - pullStartX)
+                    if (dy > dp(30) && dy > dx * 1.5f) {
+                        pullIndicator.visibility = View.VISIBLE
+                        pullTriggered = dy > dp(200)
+                        pullIndicator.text = if (pullTriggered) "↑ Lepas buat muat ulang" else "↓ Tarik lebih jauh lagi…"
+                    } else {
+                        pullTriggered = false
+                        if (dy <= dp(30)) pullIndicator.visibility = View.GONE
+                    }
+                } else if (ev.y > pullPendingY) {
+                    requestTopCheck(web, ev.x, ev.y)
+                }
+            }
+            android.view.MotionEvent.ACTION_UP, android.view.MotionEvent.ACTION_CANCEL -> {
+                if (pullTriggered && ev.actionMasked == android.view.MotionEvent.ACTION_UP) {
+                    pullIndicator.visibility = View.VISIBLE
+                    pullIndicator.text = "⟳ Memuat ulang…"
+                    web.reload()
+                    pullIndicator.postDelayed({ pullIndicator.visibility = View.GONE }, 900)
+                } else {
+                    pullIndicator.visibility = View.GONE
+                }
+                pullStartY = -1f
+                pullTriggered = false
+            }
+        }
+    }
+
+    private fun saveTabs() {
+        if (!::prefs.isInitialized || tabs.isEmpty()) return
+        val urls = tabs.map { it.web.url ?: it.pendingUrl }
+        val kas = tabs.map { if (it.keepAlive) "1" else "0" }
+        val dks = tabs.map { if (it.desktop) "1" else "0" }
+        prefs.edit().putString("tabs_urls", urls.joinToString("\n")).putInt("tabs_active", active).putString("tabs_keepalive", kas.joinToString("\n")).putString("tabs_desktop", dks.joinToString("\n")).apply()
+    }
+
+    override fun onPause() {
+        super.onPause()
+        saveTabs()
+    }
+
+
+    private fun jsonStr(json: String, key: String): String? {
+        val pat = "\"" + key + "\":\""
+        val i = json.indexOf(pat)
+        if (i < 0) return null
+        var j = i + pat.length
+        val sb = StringBuilder()
+        while (j < json.length) {
+            val c = json[j]
+            if (c == '\\' && j + 1 < json.length) {
+                val n = json[j + 1]
+                when (n) {
+                    'n' -> sb.append('\n')
+                    't' -> sb.append('\t')
+                    'r' -> sb.append('\r')
+                    'u' -> {
+                        if (j + 5 < json.length) {
+                            val hex = json.substring(j + 2, j + 6)
+                            val cp = hex.toIntOrNull(16)
+                            if (cp != null) sb.append(cp.toChar())
+                            j += 4
+                        }
+                    }
+                    else -> sb.append(n)
+                }
+                j += 2
+            } else if (c == '"') {
+                break
+            } else {
+                sb.append(c)
+                j++
+            }
+        }
+        return sb.toString()
+    }
+
+    private fun decodeJs(v: String?): String {
+        if (v == null || v == "null") return ""
+        if (v.length >= 2 && v.startsWith("\"")) return jsonStr("{\"m\":" + v + "}", "m") ?: ""
+        return v
+    }
+
+    private fun jsQuote(s: String): String =
+        "'" + s.replace("\\", "\\\\").replace("'", "\\'").replace("\n", " ") + "'"
+
+    private fun pollCmdRaw(): String {
+        val conn = (java.net.URL(relayBase() + "/cmd").openConnection() as java.net.HttpURLConnection).apply {
+            connectTimeout = 10000
+            readTimeout = 15000
+            requestMethod = "GET"
+        }
+        return conn.inputStream.bufferedReader().readText()
+    }
+
+    private fun sendResult(lines: List<String>) {
+        Thread {
+            for (ln in lines) {
+                try {
+                    val conn = (java.net.URL(relayBase() + "/res").openConnection() as java.net.HttpURLConnection).apply {
+                        requestMethod = "POST"
+                        doOutput = true
+                        connectTimeout = 10000
+                        readTimeout = 10000
+                        setRequestProperty("Content-Type", "text/plain; charset=utf-8")
+                    }
+                    conn.outputStream.write(ln.toByteArray(Charsets.UTF_8))
+                    conn.outputStream.flush()
+                    conn.responseCode
+                    conn.disconnect()
+                } catch (e: Exception) { }
+                try { Thread.sleep(200) } catch (e: Exception) { }
+            }
+        }.start()
+    }
+
+    private fun sendResult(text: String) = sendResult(listOf(text))
+
+
+    private fun showRemoteServerDialog() {
+        val et = EditText(this).apply {
+            setText(relayBase())
+            hint = "http://server:port/wm/<kode-rahasia>"
+            setSingleLine(true)
+        }
+        AlertDialog.Builder(this)
+            .setTitle("Server Remote")
+            .setMessage("Alamat server perantara buat remote. Siapa pun yang menjalankan server perantara ini dan tahu alamat lengkapnya bisa menyetir d2browser selama Remote Muse ON. Reset buat balik ke server bawaan (VPS lu).")
+            .setView(et)
+            .setPositiveButton("Simpan") { _, _ ->
+                var v = et.text.toString().trim().trimEnd('/')
+                if (v.isNotEmpty() && !v.startsWith("http://") && !v.startsWith("https://")) v = "http://" + v
+                prefs.edit().putString("remote_base", v).apply()
+                if (remoteOn) {
+                    stopRemote()
+                    startRemote()
+                }
+                Toast.makeText(this, "Server remote disimpan", Toast.LENGTH_SHORT).show()
+            }
+            .setNeutralButton("Reset") { _, _ ->
+                prefs.edit().remove("remote_base").apply()
+                if (remoteOn) {
+                    stopRemote()
+                    startRemote()
+                }
+                Toast.makeText(this, "Balik ke server bawaan", Toast.LENGTH_SHORT).show()
+            }
+            .setNegativeButton("Batal", null)
+            .show()
+    }
+
+    private fun startRemote() {
+        if (remoteThread?.isAlive == true) {
+            remoteOn = true
+            return
+        }
+        remoteOn = true
+        remoteStatus = "jalan"
+        remoteThread = Thread {
+            sendResult("OK hello d2browser remote ON")
+            while (remoteOn) {
+                try {
+                    val msg = jsonStr(pollCmdRaw(), "cmd")
+                    if (!msg.isNullOrBlank()) handleRemoteCmd(msg)
+                    remoteStatus = "jalan"
+                } catch (e: Exception) {
+                    remoteStatus = "error: " + e.javaClass.simpleName
+                }
+                try { Thread.sleep(2000) } catch (e: Exception) { }
+            }
+        }
+        remoteThread?.start()
+    }
+
+    private fun stopRemote() {
+        remoteOn = false
+        remoteStatus = "off"
+    }
+
+    private fun handleRemoteCmd(msg: String) {
+        val parts = msg.split(" ", limit = 4)
+        if (parts.size < 3) return
+        val id = parts[1]
+        val action = parts[2]
+        val rest = if (parts.size > 3) parts[3] else ""
+        val ts = id.toLongOrNull()
+        if (ts != null && System.currentTimeMillis() - ts > 120000) return
+        synchronized(remoteSeen) {
+            if (remoteSeen.contains(id)) return
+            remoteSeen.add(id)
+            if (remoteSeen.size > 200) remoteSeen.clear()
+        }
+        remoteStatus = "cmd: " + action
+        Handler(Looper.getMainLooper()).post {
+            try {
+                executeRemote(id, action, rest)
+            } catch (e: Exception) {
+                sendResult("ERR " + id + " " + (e.message ?: "gagal"))
+            }
+        }
+    }
+
+    private fun executeRemote(id: String, action: String, rest: String) {
+        val web = if (active >= 0) tabs[active].web else null
+        when (action) {
+            "open" -> {
+                if (web != null) {
+                    web.loadUrl(rest)
+                    tabs.getOrNull(active)?.loaded = true
+                    tabs.getOrNull(active)?.pendingUrl = rest
+                } else createTab(rest)
+                sendResult("OK " + id + " opened " + rest)
+            }
+            "opennew" -> {
+                createTab(rest)
+                sendResult("OK " + id + " new tab " + rest)
+            }
+            "reload" -> {
+                web?.reload()
+                sendResult("OK " + id + " reload")
+            }
+            "back" -> {
+                if (web != null && web.canGoBack()) web.goBack()
+                sendResult("OK " + id + " back")
+            }
+            "switch" -> {
+                val n = rest.trim().toIntOrNull()
+                if (n != null && n >= 0 && n < tabs.size) {
+                    switchTab(n)
+                    sendResult("OK " + id + " switch " + n)
+                } else sendResult("ERR " + id + " tab tidak ada")
+            }
+            "info" -> {
+                val sb = StringBuilder()
+                sb.append("aktif: ").append(active).append(" | ")
+                sb.append("judul: ").append(web?.title ?: "-").append(" | ")
+                sb.append("url: ").append(web?.url ?: "-").append(" | tabs: ")
+                tabs.forEachIndexed { idx, t -> sb.append("[").append(idx).append("] ").append(t.title.take(30)).append(" ; ") }
+                sendResult("OK " + id + " " + sb.toString().take(3500))
+            }
+            "text" -> {
+                if (web == null) {
+                    sendResult("ERR " + id + " tidak ada tab")
+                    return
+                }
+                web.evaluateJavascript("(document.body?document.body.innerText:'').substring(0,12000)") { v ->
+                    val t = decodeJs(v)
+                    if (t.isBlank()) {
+                        sendResult("OK " + id + " (teks kosong)")
+                    } else {
+                        val chunks = t.chunked(3000)
+                        val lines = chunks.mapIndexed { idx, ch -> "RES " + id + " " + (idx + 1) + "/" + chunks.size + " " + ch }
+                        sendResult(lines)
+                    }
+                }
+            }
+            "taplist" -> {
+                if (web == null) {
+                    sendResult("ERR " + id + " tidak ada tab")
+                    return
+                }
+                web.evaluateJavascript("(function(){var out=[];var els=document.querySelectorAll('a,button,input,[role=button]');for(var i=0;i<els.length&&out.length<50;i++){var e=els[i];var s=((e.innerText||e.value||'')+'').trim();if(s)out.push(s.substring(0,40));}return out.join(' | ');})()") { v ->
+                    sendResult("OK " + id + " " + decodeJs(v).take(3500))
+                }
+            }
+            "tap" -> {
+                if (web == null) {
+                    sendResult("ERR " + id + " tidak ada tab")
+                    return
+                }
+                val js = "(function(t){t=t.toLowerCase();var els=document.querySelectorAll('a,button,input,[role=button]');for(var i=0;i<els.length;i++){var e=els[i];var s=((e.innerText||e.value||'')+'').trim().toLowerCase();if(s&&s.indexOf(t)>=0){e.click();return 'clicked: '+s.substring(0,40);}}return 'not found';})(" + jsQuote(rest) + ")"
+                web.evaluateJavascript(js) { v ->
+                    sendResult("OK " + id + " " + decodeJs(v))
+                }
+            }
+            "input" -> {
+                if (web == null) {
+                    sendResult("ERR " + id + " tidak ada tab")
+                    return
+                }
+                val sp = rest.indexOf(' ')
+                val idx = if (sp > 0) rest.substring(0, sp).toIntOrNull() else null
+                val value = if (sp > 0) rest.substring(sp + 1) else ""
+                if (idx == null) {
+                    sendResult("ERR " + id + " format: input <nomor> <nilai>")
+                    return
+                }
+                val js = "(function(n,v){var els=[];var all=document.querySelectorAll('input,textarea');for(var i=0;i<all.length;i++){var e=all[i];if(e.type!=='hidden')els.push(e);}var e=els[n];if(!e)return 'input ke-'+n+' tidak ada (total '+els.length+')';var proto=e.tagName==='TEXTAREA'?HTMLTextAreaElement.prototype:HTMLInputElement.prototype;var st=Object.getOwnPropertyDescriptor(proto,'value').set;st.call(e,v);e.dispatchEvent(new Event('input',{bubbles:true}));e.dispatchEvent(new Event('change',{bubbles:true}));return 'terisi input '+n+' type='+(e.type||'text');})(" + idx + "," + jsQuote(value) + ")"
+                web.evaluateJavascript(js) { v ->
+                    sendResult("OK " + id + " " + decodeJs(v))
+                }
+            }
+            "enter" -> {
+                if (web == null) {
+                    sendResult("ERR " + id + " tidak ada tab")
+                    return
+                }
+                web.evaluateJavascript("(function(){var a=document.activeElement;if(!a)return 'tidak ada fokus';a.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',code:'Enter',keyCode:13,bubbles:true}));var f=a.closest?a.closest('form'):null;if(f){if(f.requestSubmit)f.requestSubmit();else f.submit();return 'enter + submit form';}return 'enter terkirim';})()") { v ->
+                    sendResult("OK " + id + " " + decodeJs(v))
+                }
+            }
+            else -> sendResult("ERR " + id + " perintah tidak dikenal: " + action)
+        }
+    }
+
+
+
+    private fun hostOf(u: String): String {
+        return try {
+            java.net.URI(u).host ?: u
+        } catch (e: Exception) {
+            u
+        }
+    }
+
+    private fun chipLabel(t: Tab): String {
+        val s = if (t.title.length > 16) t.title.substring(0, 16) + "…" else t.title
+        return if (t.keepAlive) "📌 " + s else s
+    }
+
+    private fun setKeepAlive(t: Tab, on: Boolean) {
+        t.keepAlive = on
+        t.titleBtn.text = chipLabel(t)
+        if (on) {
+            if (!t.loaded && t.pendingUrl.isNotBlank()) {
+                t.loaded = true
+                t.web.loadUrl(t.pendingUrl)
+            }
+            t.web.onResume()
+        } else if (tabs.getOrNull(active) != t) t.web.onPause()
+        saveTabs()
+        Toast.makeText(this, if (on) "Tab ini selalu hidup 📌" else "Tab ini boleh tidur lagi", Toast.LENGTH_SHORT).show()
+    }
+
+    private fun captureThumb(t: Tab) {
+        try {
+            val w = t.web.width
+            val h = t.web.height
+            if (w <= 0 || h <= 0) return
+            val tw = 288
+            val th = (tw.toFloat() * h / w).toInt().coerceIn(120, 400)
+            val bmp = Bitmap.createBitmap(tw, th, Bitmap.Config.ARGB_8888)
+            val cv = android.graphics.Canvas(bmp)
+            cv.scale(tw.toFloat() / w, th.toFloat() / h)
+            t.web.draw(cv)
+            t.thumb = bmp
+        } catch (e: Exception) { }
+    }
+
+    private fun hideTabGrid() {
+        gridOverlay?.visibility = View.GONE
+    }
+
+    private fun showTabGrid() {
+        if (active >= 0 && active < tabs.size) captureThumb(tabs[active])
+        val old = gridOverlay
+        if (old != null) container.removeView(old)
+        val overlay = FrameLayout(this).apply {
+            setBackgroundColor(colBar)
+            layoutParams = FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT)
+        }
+        val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        val head = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = android.view.Gravity.CENTER_VERTICAL
+            setPadding(dp(14), dp(10), dp(8), dp(10))
+        }
+        val title = TextView(this).apply {
+            text = "Tab terbuka (" + tabs.size + ")"
+            setTextColor(colTextMain)
+            textSize = 16f
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        val addBtn = Button(this).apply {
+            text = "+ Tab baru"
+            setTextColor(colTextMain)
+            background = tabBg(false)
+            setOnClickListener {
+                hideTabGrid()
+                createTab("https://www.google.com")
+            }
+        }
+        val closeGrid = Button(this).apply {
+            text = "✕"
+            setTextColor(colTextMain)
+            background = tabBg(false)
+            setOnClickListener { hideTabGrid() }
+        }
+        head.addView(title); head.addView(addBtn); head.addView(closeGrid)
+        col.addView(head)
+        val scroll = android.widget.ScrollView(this)
+        val grid = android.widget.GridLayout(this).apply {
+            columnCount = 2
+            setPadding(dp(8), dp(4), dp(8), dp(12))
+        }
+        tabs.forEachIndexed { idx, t ->
+            val card = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                background = tabBg(idx == active)
+                setPadding(dp(6), dp(6), dp(6), dp(8))
+            }
+            val lp = android.widget.GridLayout.LayoutParams().apply {
+                width = 0
+                height = LinearLayout.LayoutParams.WRAP_CONTENT
+                columnSpec = android.widget.GridLayout.spec(idx % 2, 1f)
+                rowSpec = android.widget.GridLayout.spec(idx / 2)
+                setMargins(dp(5), dp(5), dp(5), dp(5))
+            }
+            card.layoutParams = lp
+            val img = android.widget.ImageView(this).apply {
+                layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(150))
+                scaleType = android.widget.ImageView.ScaleType.CENTER_CROP
+                if (t.thumb != null) setImageBitmap(t.thumb) else setBackgroundColor(colPill)
+            }
+            val ttl = TextView(this).apply {
+                text = t.title
+                setTextColor(colTextMain)
+                textSize = 12f
+                maxLines = 1
+                setPadding(0, dp(6), 0, 0)
+            }
+            val urlT = TextView(this).apply {
+                text = (t.web.url ?: t.pendingUrl) + if (!t.loaded) " • belum dimuat" else ""
+                setTextColor(colTextDim)
+                textSize = 10f
+                maxLines = 1
+            }
+            val kaBtn = Button(this).apply {
+                text = if (t.keepAlive) "📌 Selalu hidup: ON" else "📌 Selalu hidup: OFF"
+                textSize = 10f
+                setTextColor(if (t.keepAlive) colBlue else colTextDim)
+                background = tabBg(false)
+                setOnClickListener {
+                    setKeepAlive(t, !t.keepAlive)
+                    showTabGrid()
+                }
+            }
+            val xBtn = Button(this).apply {
+                text = "✕ Tutup tab"
+                textSize = 10f
+                setTextColor(colTextDim)
+                background = tabBg(false)
+                setOnClickListener {
+                    closeTab(idx)
+                    showTabGrid()
+                }
+            }
+            card.addView(img); card.addView(ttl); card.addView(urlT); card.addView(kaBtn); card.addView(xBtn)
+            card.setOnClickListener {
+                switchTab(idx)
+                hideTabGrid()
+            }
+            grid.addView(card)
+        }
+        scroll.addView(grid)
+        col.addView(scroll)
+        overlay.addView(col)
+        container.addView(overlay)
+        overlay.bringToFront()
+        gridOverlay = overlay
+    }
+
+    private fun applyTheme() {
+        window.statusBarColor = colBar
+        window.navigationBarColor = colBar
+        topBar.setBackgroundColor(colBar)
+        stripRow.setBackgroundColor(colBar)
+        urlBar.background = pillBg()
+        urlBar.setTextColor(colTextMain)
+        urlBar.setHintTextColor(colTextDim)
+        topNewBtn.setTextColor(colTextMain)
+        topReloadBtn.setTextColor(colTextMain)
+        topMenuBtn.setTextColor(colTextMain)
+        if (::topGridBtn.isInitialized) {
+            topGridBtn.setTextColor(colTextMain)
+            topGridBtn.background = gridBtnBg()
+        }
+        progress.progressTintList = ColorStateList.valueOf(colBlue)
+        pullIndicator.background = GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = dp(20).toFloat()
+            setColor(colTabOn)
+        }
+        pullIndicator.setTextColor(colTextMain)
+        if (active >= 0) switchTab(active)
+    }
+
+    override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
+        if (keyCode == KeyEvent.KEYCODE_BACK && active >= 0 && tabs[active].web.canGoBack()) {
+            tabs[active].web.goBack()
+            return true
+        }
+        return super.onKeyDown(keyCode, event)
+    }
+
+    override fun onDestroy() {
+        remoteOn = false
+        tabs.forEach { it.web.destroy() }
+        super.onDestroy()
+    }
+}
