@@ -66,7 +66,7 @@ class MainActivity : Activity() {
     private val remoteSeen = mutableSetOf<String>()
     private lateinit var prefs: SharedPreferences
 
-    private inner class Tab(val web: WebView, val box: LinearLayout, val titleBtn: Button) {
+    private inner class Tab(var web: WebView, val box: LinearLayout, val titleBtn: Button) {
         var title: String = "Tab"
         var pendingUrl: String = ""
         var thumb: Bitmap? = null
@@ -293,7 +293,7 @@ class MainActivity : Activity() {
             val dk = (prefs.getString("tabs_desktop", "") ?: "").split("\n")
             val actIdx = prefs.getInt("tabs_active", 0).coerceIn(0, savedUrls.size - 1)
             restoring = true
-            savedUrls.take(8).forEachIndexed { idx, u ->
+            savedUrls.forEachIndexed { idx, u ->
                 val wantLoad = idx == actIdx || ka.getOrNull(idx) == "1"
                 createTab(u, wantLoad, dk.getOrNull(idx) == "1")
                 if (ka.getOrNull(idx) == "1") {
@@ -440,46 +440,8 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun createTab(url: String, loadNow: Boolean = true, desktop: Boolean = false) {
-        val web = WebView(this).apply {
-            layoutParams = FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT)
-            visibility = View.GONE
-        }
-        val box = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = android.view.Gravity.CENTER_VERTICAL
-            setPadding(dp(8), dp(1), dp(1), dp(1))
-        }
-        val titleBtn = Button(this).apply {
-            text = "Tab baru"
-            setTextColor(colTextMain)
-            setBackgroundColor(Color.TRANSPARENT)
-            textSize = 11f
-            minWidth = 0
-            minimumWidth = 0
-            minHeight = 0
-            minimumHeight = 0
-            setPadding(dp(2), dp(3), dp(2), dp(3))
-        }
-        val closeBtn = Button(this).apply {
-            text = "✕"
-            setTextColor(colTextDim)
-            setBackgroundColor(Color.TRANSPARENT)
-            textSize = 11f
-            minWidth = 0
-            minimumWidth = 0
-            minHeight = 0
-            minimumHeight = 0
-            setPadding(dp(4), dp(3), dp(4), dp(3))
-        }
-        box.addView(titleBtn); box.addView(closeBtn)
-        val tab = Tab(web, box, titleBtn)
-        tab.desktop = desktop
-        tab.pendingUrl = url
-        tabs.add(tab)
-        container.addView(web)
-        tabStrip.addView(box)
-
+    private fun wireWeb(tab: Tab) {
+        val web = tab.web
         CookieManager.getInstance().setAcceptThirdPartyCookies(web, true)
         web.settings.apply {
             javaScriptEnabled = true
@@ -541,11 +503,54 @@ class MainActivity : Activity() {
             override fun onReceivedTitle(view: WebView?, title: String?) {
                 if (!title.isNullOrBlank()) {
                     tab.title = title
-                    titleBtn.text = chipLabel(tab)
+                    tab.titleBtn.text = chipLabel(tab)
                 }
             }
         }
         web.setOnTouchListener { v, ev -> handlePull(v as WebView, ev); false }
+    }
+
+    private fun createTab(url: String, loadNow: Boolean = true, desktop: Boolean = false) {
+        val web = WebView(this).apply {
+            layoutParams = FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT)
+            visibility = View.GONE
+        }
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = android.view.Gravity.CENTER_VERTICAL
+            setPadding(dp(8), dp(1), dp(1), dp(1))
+        }
+        val titleBtn = Button(this).apply {
+            text = "Tab baru"
+            setTextColor(colTextMain)
+            setBackgroundColor(Color.TRANSPARENT)
+            textSize = 11f
+            minWidth = 0
+            minimumWidth = 0
+            minHeight = 0
+            minimumHeight = 0
+            setPadding(dp(2), dp(3), dp(2), dp(3))
+        }
+        val closeBtn = Button(this).apply {
+            text = "✕"
+            setTextColor(colTextDim)
+            setBackgroundColor(Color.TRANSPARENT)
+            textSize = 11f
+            minWidth = 0
+            minimumWidth = 0
+            minHeight = 0
+            minimumHeight = 0
+            setPadding(dp(4), dp(3), dp(4), dp(3))
+        }
+        box.addView(titleBtn); box.addView(closeBtn)
+        val tab = Tab(web, box, titleBtn)
+        tab.desktop = desktop
+        tab.pendingUrl = url
+        tabs.add(tab)
+        container.addView(web)
+        tabStrip.addView(box)
+
+        wireWeb(tab)
         titleBtn.setOnClickListener { switchTab(tabs.indexOf(tab)) }
         titleBtn.setOnLongClickListener { setKeepAlive(tab, !tab.keepAlive); true }
         closeBtn.setOnClickListener { closeTab(tabs.indexOf(tab)) }
@@ -563,14 +568,22 @@ class MainActivity : Activity() {
         val u = t.web.url
         if (u != null && u != "about:blank") t.pendingUrl = u
         try { t.web.stopLoading() } catch (e: Exception) { }
-        t.web.loadUrl("about:blank")
+        container.removeView(t.web)
+        try { t.web.destroy() } catch (e: Exception) { }
+        val fresh = WebView(this).apply {
+            layoutParams = FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT)
+            visibility = View.GONE
+        }
+        t.web = fresh
+        container.addView(fresh)
         t.loaded = false
+        wireWeb(t)
     }
 
-    private fun trimLoadedTabs() {
+    private fun trimLoadedTabs(target: Int = 5) {
         if (restoring) return
         var live = tabs.count { it.loaded && !it.keepAlive }
-        while (live > 5) {
+        while (live > target) {
             val victim = tabs.withIndex()
                 .filter { it.index != active && it.value.loaded && !it.value.keepAlive }
                 .minByOrNull { it.value.lastUsed }?.value ?: return
@@ -874,6 +887,11 @@ class MainActivity : Activity() {
     override fun onPause() {
         super.onPause()
         saveTabs()
+    }
+
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        if (level >= android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW) trimLoadedTabs(2)
     }
 
 
