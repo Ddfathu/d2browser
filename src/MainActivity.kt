@@ -2,6 +2,12 @@ package com.dfathu.webmini
 
 import android.app.Activity
 import android.app.AlertDialog
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.Service
+import android.os.IBinder
 import android.content.SharedPreferences
 import android.util.Base64
 import android.app.role.RoleManager
@@ -63,9 +69,12 @@ class MainActivity : Activity() {
     @Volatile private var remoteOn = false
     @Volatile private var remoteStatus = "off"
     @Volatile private var remoteLastId = ""
-    private var remoteThread: Thread? = null
     private val remoteSeen = mutableSetOf<String>()
     private lateinit var prefs: SharedPreferences
+
+    companion object {
+        @Volatile var liveInstance: MainActivity? = null
+    }
 
     private inner class Tab(var web: WebView, val box: LinearLayout, val titleBtn: Button) {
         var title: String = "Tab"
@@ -240,6 +249,9 @@ class MainActivity : Activity() {
         CookieManager.getInstance().setAcceptCookie(true)
         prefs = getSharedPreferences("webmini", Context.MODE_PRIVATE)
         devMode = prefs.getBoolean("dev_mode", false)
+        liveInstance = this
+        remoteOn = prefs.getBoolean("remote_on", false)
+        if (remoteOn) remoteStatus = "jalan (layanan latar)"
         if (prefs.getBoolean("remote_on", false)) startRemote()
 
         val go = {
@@ -1046,37 +1058,29 @@ class MainActivity : Activity() {
     private fun startRemote() {
         if (relayBase().isBlank()) {
             remoteOn = false
-            remoteStatus = "alamat relay kosong — daftar dulu lewat menu Buat Kunci Relay"
-            return
-        }
-        if (remoteThread?.isAlive == true) {
-            remoteOn = true
+            remoteStatus = "alamat relay kosong \u2014 daftar dulu lewat menu Buat Kunci Relay"
             return
         }
         remoteOn = true
-        remoteStatus = "jalan"
-        remoteThread = Thread {
-            sendResult("OK hello d2browser remote ON")
-            while (remoteOn) {
-                try {
-                    val msg = jsonStr(pollCmdRaw(), "cmd")
-                    if (!msg.isNullOrBlank()) handleRemoteCmd(msg)
-                    remoteStatus = "jalan"
-                } catch (e: Exception) {
-                    remoteStatus = "error: " + e.javaClass.simpleName
-                }
-                try { Thread.sleep(pollSeconds() * 1000L) } catch (e: Exception) { }
-            }
+        remoteStatus = "jalan (layanan latar)"
+        if (Build.VERSION.SDK_INT >= 33) {
+            try { requestPermissions(arrayOf("android.permission.POST_NOTIFICATIONS"), 7701) } catch (e: Exception) { }
         }
-        remoteThread?.start()
+        try {
+            val i = Intent(this, RemoteService::class.java)
+            if (Build.VERSION.SDK_INT >= 26) startForegroundService(i) else startService(i)
+        } catch (e: Exception) {
+            remoteStatus = "gagal start layanan: " + e.javaClass.simpleName
+        }
     }
 
     private fun stopRemote() {
         remoteOn = false
         remoteStatus = "off"
+        try { stopService(Intent(this, RemoteService::class.java)) } catch (e: Exception) { }
     }
 
-    private fun handleRemoteCmd(msg: String) {
+    fun handleRemoteCmd(msg: String) {
         val parts = msg.split(" ", limit = 4)
         if (parts.size < 3) return
         val id = parts[1]
@@ -1393,8 +1397,112 @@ class MainActivity : Activity() {
     }
 
     override fun onDestroy() {
-        remoteOn = false
+        if (liveInstance === this) liveInstance = null
         tabs.forEach { it.web.destroy() }
         super.onDestroy()
+    }
+}
+
+
+// Layanan latar depan: tukang cek relay tinggal di sini supaya tetap hidup
+// walau pengguna pindah aplikasi. Eksekusi perintah tetap di MainActivity
+// (yang punya WebView); layanan ini cuma mengantar perintahnya.
+class RemoteService : Service() {
+    @Volatile private var running = false
+    private var loopThread: Thread? = null
+    private val noUiSeen = mutableSetOf<String>()
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onCreate() {
+        super.onCreate()
+        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        nm.createNotificationChannel(NotificationChannel("remote", "Remote Muse", NotificationManager.IMPORTANCE_LOW))
+    }
+
+    private fun buildNotification(): Notification {
+        val pi = PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE)
+        return Notification.Builder(this, "remote")
+            .setContentTitle("d2browser \u2014 Remote Muse aktif")
+            .setContentText("Relay tersambung di latar belakang. Ketuk untuk membuka aplikasi.")
+            .setSmallIcon(android.R.drawable.stat_notify_sync)
+            .setContentIntent(pi)
+            .setOngoing(true)
+            .build()
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        startForeground(7, buildNotification())
+        if (loopThread?.isAlive == true) return START_STICKY
+        running = true
+        loopThread = Thread { pollLoop() }
+        loopThread?.start()
+        return START_STICKY
+    }
+
+    override fun onDestroy() {
+        running = false
+        loopThread?.interrupt()
+        super.onDestroy()
+    }
+
+    private fun svcPrefs() = getSharedPreferences("webmini", Context.MODE_PRIVATE)
+    private fun svcBase(): String = (svcPrefs().getString("remote_base", "") ?: "").trim().trimEnd('/')
+    private fun svcPollSeconds(): Int = svcPrefs().getInt("remote_poll_s", 2).coerceIn(2, 120)
+
+    private fun httpGet(url: String): String {
+        val conn = (java.net.URL(url).openConnection() as java.net.HttpURLConnection).apply {
+            connectTimeout = 10000
+            readTimeout = 15000
+            requestMethod = "GET"
+        }
+        return conn.inputStream.bufferedReader().readText()
+    }
+
+    private fun postRes(line: String) {
+        try {
+            val base = svcBase()
+            if (base.isBlank()) return
+            val conn = (java.net.URL(base + "/res").openConnection() as java.net.HttpURLConnection).apply {
+                requestMethod = "POST"
+                doOutput = true
+                connectTimeout = 10000
+                readTimeout = 10000
+                setRequestProperty("Content-Type", "text/plain; charset=utf-8")
+            }
+            conn.outputStream.write(line.toByteArray(Charsets.UTF_8))
+            conn.outputStream.flush()
+            conn.responseCode
+            conn.disconnect()
+        } catch (e: Exception) { }
+    }
+
+    private fun pollLoop() {
+        postRes("OK hello d2browser remote ON (layanan latar)")
+        while (running) {
+            try {
+                val base = svcBase()
+                if (base.isNotBlank()) {
+                    val raw = httpGet(base + "/cmd")
+                    val msg = try { org.json.JSONObject(raw).optString("cmd", "") } catch (e: Exception) { "" }
+                    if (msg.isNotBlank()) {
+                        val act = MainActivity.liveInstance
+                        if (act != null) {
+                            act.handleRemoteCmd(msg)
+                        } else {
+                            val id = msg.split(" ").getOrNull(1) ?: ""
+                            synchronized(noUiSeen) {
+                                if (id.isNotBlank() && !noUiSeen.contains(id)) {
+                                    noUiSeen.add(id)
+                                    if (noUiSeen.size > 200) noUiSeen.clear()
+                                    postRes("ERR " + id + " aplikasi sedang tidak terbuka \u2014 buka d2browser dulu")
+                                }
+                            }
+                        }
+                    }
+                }
+            } catch (e: Exception) { }
+            try { Thread.sleep(svcPollSeconds() * 1000L) } catch (e: Exception) { }
+        }
     }
 }
