@@ -13,6 +13,7 @@ import android.util.Base64
 import android.app.role.RoleManager
 import android.content.Context
 import android.content.Intent
+import android.content.ActivityNotFoundException
 import android.content.res.ColorStateList
 import android.graphics.Bitmap
 import android.graphics.Color
@@ -515,6 +516,42 @@ class MainActivity : Activity() {
         }
     }
 
+    // Link skema aplikasi (whatsapp://, tg://, tel:, intent://, dst.) dilempar
+    // ke aplikasi pemiliknya. Return true = sudah ditangani, WebView jangan load.
+    private fun openExternalUrl(web: WebView?, url: String): Boolean {
+        val lower = url.lowercase()
+        if (lower.startsWith("http://") || lower.startsWith("https://") ||
+            lower.startsWith("about:") || lower.startsWith("data:") ||
+            lower.startsWith("blob:") || lower.startsWith("javascript:") ||
+            lower.startsWith("file:")
+        ) return false
+        try {
+            if (lower.startsWith("intent://") || lower.startsWith("intent:")) {
+                val intent = Intent.parseUri(url, Intent.URI_INTENT_SCHEME)
+                intent.addCategory(Intent.CATEGORY_BROWSABLE)
+                intent.component = null
+                intent.selector = null
+                try {
+                    startActivity(intent)
+                } catch (e: ActivityNotFoundException) {
+                    val fallback = intent.getStringExtra("browser_fallback_url")
+                    if (!fallback.isNullOrEmpty()) web?.loadUrl(fallback)
+                    else Toast.makeText(this, "Nggak ada aplikasi buat buka link ini", Toast.LENGTH_SHORT).show()
+                }
+                return true
+            }
+            val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url))
+            intent.addCategory(Intent.CATEGORY_BROWSABLE)
+            intent.flags = Intent.FLAG_ACTIVITY_NEW_TASK
+            startActivity(intent)
+        } catch (e: ActivityNotFoundException) {
+            Toast.makeText(this, "Nggak ada aplikasi buat buka link ini", Toast.LENGTH_SHORT).show()
+        } catch (e: Exception) {
+            Toast.makeText(this, "Link gagal dibuka: " + (e.message ?: "").take(40), Toast.LENGTH_SHORT).show()
+        }
+        return true
+    }
+
     private fun wireWeb(tab: Tab) {
         val web = tab.web
         CookieManager.getInstance().setAcceptThirdPartyCookies(web, true)
@@ -532,6 +569,18 @@ class MainActivity : Activity() {
             userAgentString = if (tab.desktop) desktopUA else chromeUA
         }
         web.webViewClient = object : WebViewClient() {
+            override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
+                val u = request?.url?.toString() ?: return false
+                if (request.isForMainFrame == false) return false
+                return openExternalUrl(view, u)
+            }
+
+            @Deprecated("Deprecated in Java")
+            override fun shouldOverrideUrlLoading(view: WebView?, url: String?): Boolean {
+                if (url == null) return false
+                return openExternalUrl(view, url)
+            }
+
             override fun shouldInterceptRequest(view: WebView?, request: WebResourceRequest?): WebResourceResponse? {
                 if (!tab.desktop || request == null || !request.isForMainFrame) return null
                 if (request.method != "GET") return null

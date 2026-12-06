@@ -7,8 +7,8 @@ KOTLINC=~/android-toolchain/kotlinc/bin/kotlinc
 BT=~/android-toolchain/sdk/build-tools/34.0.0
 AJ=~/android-toolchain/sdk/platforms/android-34/android.jar
 KEYSTORE=~/webmini-signing/webmini.keystore   # keystore kamu sendiri
-VERSION_CODE=48
-VERSION_NAME=1.47
+VERSION_CODE=49
+VERSION_NAME=1.48
 
 export JAVA_HOME=$JDK PATH=$JDK/bin:$PATH
 cd "$(dirname "$0")"
