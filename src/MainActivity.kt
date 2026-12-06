@@ -220,7 +220,7 @@ class MainActivity : Activity() {
         suggestList = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         suggestBox = ScrollView(this).apply {
             setBackgroundColor(colBar)
-            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(252))
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(300))
             visibility = View.GONE
             addView(suggestList)
         }
@@ -586,7 +586,7 @@ class MainActivity : Activity() {
         if (t.isEmpty() || !::prefs.isInitialized) return
         searchList.removeAll { it.equals(t, true) }
         searchList.add(0, t)
-        while (searchList.size > 50) searchList.removeAt(searchList.size - 1)
+        while (searchList.size > 100) searchList.removeAt(searchList.size - 1)
         prefs.edit().putString("searches_v1", searchList.joinToString("\n")).apply()
     }
 
@@ -611,7 +611,7 @@ class MainActivity : Activity() {
         } else {
             histList.add(0, HistEntry(url, cleanTitle, 1, now))
         }
-        while (histList.size > 200) histList.removeAt(histList.size - 1)
+        while (histList.size > 300) histList.removeAt(histList.size - 1)
         saveHistory()
     }
 
@@ -637,7 +637,7 @@ class MainActivity : Activity() {
         if (::suggestBox.isInitialized) suggestBox.visibility = View.GONE
     }
 
-    private fun suggestRow(main: String, sub: String, act: () -> Unit): View {
+    private fun suggestRow(main: String, sub: String, longAct: (() -> Unit)? = null, act: () -> Unit): View {
         val row = LinearLayout(this)
         row.orientation = LinearLayout.VERTICAL
         row.setPadding(dp(16), dp(9), dp(16), dp(9))
@@ -657,6 +657,7 @@ class MainActivity : Activity() {
         row.addView(t1)
         row.addView(t2)
         row.setOnClickListener { act() }
+        if (longAct != null) row.setOnLongClickListener { longAct(); true }
         return row
     }
 
@@ -680,9 +681,9 @@ class MainActivity : Activity() {
             .filter { it.url.lowercase().contains(ql) || it.title.lowercase().contains(ql) }
             .sortedByDescending { it.visits }
         for (h in matches) {
-            if (count >= 7) break
+            if (count >= 300) break
             val u = h.url
-            suggestList.addView(suggestRow(if (h.title.isNotBlank()) h.title else u, u) {
+            suggestList.addView(suggestRow(if (h.title.isNotBlank()) h.title else u, u, { confirmDeleteHistory(h) }) {
                 hideSuggest()
                 urlBar.clearFocus()
                 if (active >= 0) tabs[active].web.loadUrl(u)
@@ -690,11 +691,11 @@ class MainActivity : Activity() {
             count++
         }
         for (s in searchList) {
-            if (count >= 7) break
+            if (count >= 300) break
             if (s.equals(q, true)) continue
             if (!s.lowercase().contains(ql)) continue
             val sq = s
-            suggestList.addView(suggestRow("\uD83D\uDD0D " + sq, "Penelusuran sebelumnya") {
+            suggestList.addView(suggestRow("\uD83D\uDD0D " + sq, "Penelusuran sebelumnya", { confirmDeleteSearch(sq) }) {
                 urlBar.setText(sq)
                 submitUrlBar()
                 urlBar.clearFocus()
@@ -702,6 +703,47 @@ class MainActivity : Activity() {
             count++
         }
         suggestBox.visibility = if (count > 0) View.VISIBLE else View.GONE
+    }
+
+    private fun confirmDeleteHistory(h: HistEntry) {
+        AlertDialog.Builder(this)
+            .setTitle(if (h.title.isNotBlank()) h.title else h.url)
+            .setItems(arrayOf("Hapus dari riwayat", "Hapus SEMUA riwayat")) { _, which ->
+                if (which == 0) {
+                    histList.remove(h)
+                    saveHistory()
+                    refreshSuggestions()
+                    Toast.makeText(this, "Dihapus dari riwayat", Toast.LENGTH_SHORT).show()
+                } else {
+                    AlertDialog.Builder(this)
+                        .setTitle("Hapus semua riwayat?")
+                        .setMessage("Semua riwayat kunjungan dan pencarian bakal dibersihkan.")
+                        .setPositiveButton("Hapus semua") { _, _ ->
+                            histList.clear()
+                            searchList.clear()
+                            saveHistory()
+                            prefs.edit().putString("searches_v1", "").apply()
+                            refreshSuggestions()
+                        }
+                        .setNegativeButton("Batal", null)
+                        .show()
+                }
+            }
+            .setNegativeButton("Batal", null)
+            .show()
+    }
+
+    private fun confirmDeleteSearch(s: String) {
+        AlertDialog.Builder(this)
+            .setTitle(s)
+            .setItems(arrayOf("Hapus dari riwayat pencarian")) { _, _ ->
+                searchList.removeAll { it.equals(s, true) }
+                prefs.edit().putString("searches_v1", searchList.joinToString("\n")).apply()
+                refreshSuggestions()
+                Toast.makeText(this, "Dihapus dari riwayat", Toast.LENGTH_SHORT).show()
+            }
+            .setNegativeButton("Batal", null)
+            .show()
     }
 
     private fun createTab(url: String, loadNow: Boolean = true, desktop: Boolean = false, insertAt: Int = -1, openerTab: Tab? = null): Tab {
