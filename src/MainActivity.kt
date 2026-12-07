@@ -63,7 +63,7 @@ class MainActivity : Activity() {
     private var devMode = false
     @Volatile private var desktopFetchStatus = "belum jalan"
     private val defaultRelay = ""
-    private val registerUrl = "https://d2browser-relay.ddfathu5.workers.dev"
+    private val registerUrl = "https://worker-kamu.workers.dev"
     private val cloudDefault = "https://server-cloud-kamu.up.railway.app/?token=TOKEN_KAMU"
     private fun cloudBase(): String {
         val v = if (::prefs.isInitialized) (prefs.getString("cloud_base", "") ?: "").trim() else ""
@@ -2103,12 +2103,24 @@ class RemoteService : Service() {
 
     private fun pollLoop() {
         postRes("OK hello d2browser remote ON (layanan latar)")
+        var lastHb = 0L
+        var lastCmdId = "-"
+        var pollCount = 0
         while (running) {
             try {
                 val base = svcBase()
                 if (base.isNotBlank()) {
                     val raw = httpGet(base + "/cmd")
                     val msg = try { org.json.JSONObject(raw).optString("cmd", "") } catch (e: Exception) { "" }
+                    pollCount++
+                    if (msg.isNotBlank()) {
+                        lastCmdId = msg.split(" ").getOrNull(1) ?: "-"
+                    }
+                    val nowHb = System.currentTimeMillis()
+                    if (nowHb - lastHb >= 15000) {
+                        lastHb = nowHb
+                        postRes("HB " + nowHb + " poll=" + pollCount + " ui=" + (if (MainActivity.liveInstance != null) "1" else "0") + " last=" + lastCmdId)
+                    }
                     if (msg.isNotBlank()) {
                         val act = MainActivity.liveInstance
                         if (act != null) {
