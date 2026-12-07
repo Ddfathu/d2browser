@@ -2024,6 +2024,11 @@ class RemoteService : Service() {
     private var loopThread: Thread? = null
     private var wakeLock: android.os.PowerManager.WakeLock? = null
     private val noUiSeen = mutableSetOf<String>()
+    @Volatile private var lastLoopBeat = 0L
+    @Volatile private var loopRestarts = 0
+    @Volatile private var lastLoopError = ""
+    @Volatile private var loopGen = 0
+    private var watchdogThread: Thread? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -2057,14 +2062,34 @@ class RemoteService : Service() {
         } catch (e: Exception) { }
         if (loopThread?.isAlive == true) return START_STICKY
         running = true
-        loopThread = Thread { pollLoop() }
+        lastLoopBeat = System.currentTimeMillis()
+        val g0 = ++loopGen
+        loopThread = Thread { pollLoop(g0) }
         loopThread?.start()
+        if (watchdogThread?.isAlive != true) {
+            watchdogThread = Thread { watchdogLoop() }
+            watchdogThread?.start()
+        }
         return START_STICKY
     }
 
     override fun onDestroy() {
         running = false
         loopThread?.interrupt()
+        watchdogThread?.interrupt()
+        // Kalau layanan dimatikan sistem padahal user masih mau Remote ON:
+        // jadwalkan bangun lagi sendiri lewat alarm.
+        try {
+            if (svcPrefs().getBoolean("remote_on", false)) {
+                val am = getSystemService(Context.ALARM_SERVICE) as android.app.AlarmManager
+                val pi = PendingIntent.getService(this, 99, Intent(this, RemoteService::class.java), PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
+                try {
+                    am.setExactAndAllowWhileIdle(android.app.AlarmManager.RTC_WAKEUP, System.currentTimeMillis() + 15000, pi)
+                } catch (e: Exception) {
+                    am.setAndAllowWhileIdle(android.app.AlarmManager.RTC_WAKEUP, System.currentTimeMillis() + 60000, pi)
+                }
+            }
+        } catch (e: Exception) { }
         try { if (wakeLock?.isHeld == true) wakeLock?.release() } catch (e: Exception) { }
         wakeLock = null
         super.onDestroy()
@@ -2101,12 +2126,30 @@ class RemoteService : Service() {
         } catch (e: Exception) { }
     }
 
-    private fun pollLoop() {
+    private fun watchdogLoop() {
+        while (running) {
+            try { Thread.sleep(20000) } catch (e: Exception) { }
+            if (!running) break
+            try {
+                if (System.currentTimeMillis() - lastLoopBeat > 45000) {
+                    loopRestarts++
+                    try { loopThread?.interrupt() } catch (e: Exception) { }
+                    lastLoopBeat = System.currentTimeMillis()
+                    val g = ++loopGen
+                    loopThread = Thread { pollLoop(g) }
+                    loopThread?.start()
+                }
+            } catch (t: Throwable) { }
+        }
+    }
+
+    private fun pollLoop(gen: Int) {
         postRes("OK hello d2browser remote ON (layanan latar)")
         var lastHb = 0L
         var lastCmdId = "-"
         var pollCount = 0
-        while (running) {
+        while (running && gen == loopGen) {
+            lastLoopBeat = System.currentTimeMillis()
             try {
                 val base = svcBase()
                 if (base.isNotBlank()) {
@@ -2119,7 +2162,7 @@ class RemoteService : Service() {
                     val nowHb = System.currentTimeMillis()
                     if (nowHb - lastHb >= 15000) {
                         lastHb = nowHb
-                        postRes("HB " + nowHb + " poll=" + pollCount + " ui=" + (if (MainActivity.liveInstance != null) "1" else "0") + " last=" + lastCmdId)
+                        postRes("HB " + nowHb + " poll=" + pollCount + " ui=" + (if (MainActivity.liveInstance != null) "1" else "0") + " last=" + lastCmdId + " rst=" + loopRestarts + (if (lastLoopError.isNotEmpty()) " err=" + lastLoopError else ""))
                     }
                     if (msg.isNotBlank()) {
                         val act = MainActivity.liveInstance
@@ -2137,7 +2180,7 @@ class RemoteService : Service() {
                         }
                     }
                 }
-            } catch (e: Exception) { }
+            } catch (t: Throwable) { lastLoopError = t.javaClass.simpleName }
             try { Thread.sleep(svcPollSeconds() * 1000L) } catch (e: Exception) { }
         }
     }
