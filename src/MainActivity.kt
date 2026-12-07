@@ -46,6 +46,9 @@ import android.widget.ProgressBar
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
+import android.content.ContentValues
+import android.os.Environment
+import android.provider.MediaStore
 
 class MainActivity : Activity() {
     private lateinit var urlBar: EditText
@@ -65,7 +68,7 @@ class MainActivity : Activity() {
     @Volatile private var desktopFetchStatus = "belum jalan"
     private val defaultRelay = ""
     private val registerUrl = "https://worker-kamu.workers.dev"
-    private val cloudDefault = "https://server-cloud-kamu.up.railway.app/?token=TOKEN_KAMU"
+    private val cloudDefault = "https://server-cloud-kamu.up.railway.app/?token=<redacted>"
     private fun cloudBase(): String {
         val v = if (::prefs.isInitialized) (prefs.getString("cloud_base", "") ?: "").trim() else ""
         return if (v.isNotEmpty()) v else cloudDefault
@@ -303,6 +306,7 @@ class MainActivity : Activity() {
         if (remoteOn) remoteStatus = "jalan (layanan latar)"
         if (prefs.getBoolean("remote_on", false)) startRemote()
         loadHistory()
+        try { DownloadHub.restore(this) } catch (e: Exception) { }
 
         val go = { submitUrlBar() }
         goBtnSetup(go)
@@ -408,6 +412,7 @@ class MainActivity : Activity() {
         menu.menu.add(0, 17, 0, "Buat URL Server Remot")
         menu.menu.add(0, 18, 0, "Interval cek relay: " + pollSeconds() + " detik")
         menu.menu.add(0, 19, 0, "\u2601 Mode Cloud: " + if (cloudOn) "ON" else "OFF")
+        menu.menu.add(0, 22, 0, "Download")
         menu.menu.add(0, 21, 0, "\u21bb Restart Remote")
         menu.menu.add(0, 20, 0, "Server Cloud (URL Railway)\u2026")
         menu.setOnMenuItemClickListener { item ->
@@ -467,6 +472,9 @@ class MainActivity : Activity() {
                 19 -> {
                     if (cloudOn) closeCloud() else openCloud()
                 }
+                22 -> {
+                    showDownloadsPanel()
+                }
                 20 -> {
                     showCloudServerDialog()
                 }
@@ -500,6 +508,259 @@ class MainActivity : Activity() {
             true
         }
         menu.show()
+    }
+
+    // ===== Download: tangkapan dari WebView + panel unduhan =====
+
+    private fun onDownloadStart(tab: Tab, url: String?, userAgent: String?, contentDisposition: String?, mimetype: String?, contentLength: Long) {
+        if (url.isNullOrBlank()) return
+        val lower = url.lowercase()
+        if (lower.startsWith("blob:") || lower.startsWith("data:")) {
+            Toast.makeText(this, "Download tipe blob:/data: belum didukung", Toast.LENGTH_LONG).show()
+            return
+        }
+        if (!lower.startsWith("http://") && !lower.startsWith("https://")) return
+        val name = try { android.webkit.URLUtil.guessFileName(url, contentDisposition, mimetype) } catch (e: Exception) { null } ?: "download"
+        val cookie = try { CookieManager.getInstance().getCookie(url) } catch (e: Exception) { null }
+        val req = DlRequest(url, name, userAgent, cookie, tab.web.url, mimetype, if (contentLength > 0) contentLength else -1)
+        DownloadHub.enqueue(this, req)
+        ensureDownloadService()
+        if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission("android.permission.POST_NOTIFICATIONS") != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+            try { requestPermissions(arrayOf("android.permission.POST_NOTIFICATIONS"), 7702) } catch (e: Exception) { }
+        }
+        if (Build.VERSION.SDK_INT < 29 && checkSelfPermission("android.permission.WRITE_EXTERNAL_STORAGE") != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+            try { requestPermissions(arrayOf("android.permission.WRITE_EXTERNAL_STORAGE"), 7703) } catch (e: Exception) { }
+        }
+        Toast.makeText(this, "Download dimulai: " + sanitizeFileName(name), Toast.LENGTH_SHORT).show()
+    }
+
+    private fun ensureDownloadService() {
+        try {
+            val i = Intent(this, DownloadService::class.java)
+            if (Build.VERSION.SDK_INT >= 26) startForegroundService(i) else startService(i)
+        } catch (e: Exception) { }
+    }
+
+    private fun dlBtn(label: String, onClick: () -> Unit): Button = Button(this).apply {
+        text = label
+        textSize = 11f
+        minWidth = 0
+        minimumWidth = 0
+        minHeight = 0
+        minimumHeight = 0
+        setPadding(dp(12), dp(4), dp(12), dp(4))
+        setOnClickListener { onClick() }
+    }
+
+    private fun dlInfoText(t: DownloadTask): String {
+        val dl = fmtDlBytes(t.downloadedBytes())
+        val tot = if (t.totalBytes > 0) fmtDlBytes(t.totalBytes) else "?"
+        return when (t.state) {
+            DlState.QUEUED -> "Menunggu antrean…"
+            DlState.RUNNING -> {
+                val pct = t.progressPct()
+                val thr = if (t.singleMode) "1 thread (mode tunggal)"
+                    else t.threadLimit.toString() + " thread" + (if (t.fellBack) " (fallback)" else "")
+                dl + " / " + tot + (if (pct >= 0) " • " + pct + "%" else "") +
+                    " • " + fmtDlBytes(t.speedBps()) + "/s • " + thr
+            }
+            DlState.PAUSED -> "Jeda • " + dl + " / " + tot
+            DlState.DONE -> "Selesai • " + tot
+            DlState.FAILED -> "Gagal: " + (t.error ?: "")
+            DlState.CANCELLED -> "Dibatalkan"
+        }
+    }
+
+    private fun showDownloadsPanel() {
+        DownloadHub.restore(this)
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(16), dp(8), dp(16), dp(8))
+        }
+        val scroll = ScrollView(this).apply { addView(root) }
+        val dlg = AlertDialog.Builder(this)
+            .setTitle("Download")
+            .setView(scroll)
+            .setPositiveButton("Tutup", null)
+            .create()
+        val handler = Handler(Looper.getMainLooper())
+        val render = object : Runnable {
+            override fun run() {
+                renderDlRows(root)
+                if (dlg.isShowing) handler.postDelayed(this, 700)
+            }
+        }
+        dlg.setOnShowListener { handler.post(render) }
+        dlg.setOnDismissListener { handler.removeCallbacks(render) }
+        dlg.show()
+    }
+
+    private fun renderDlRows(root: LinearLayout) {
+        root.removeAllViews()
+        val list = synchronized(DownloadHub.entries) { DownloadHub.entries.toList() }
+        val liveUris = list.mapNotNull { it.publishedUri }.filter { it.isNotBlank() }.toSet()
+        val hist = DownloadHub.history(this).filter { it.uri.isBlank() || it.uri !in liveUris }
+        if (list.isEmpty() && hist.isEmpty()) {
+            root.addView(TextView(this).apply {
+                text = "Belum ada download."
+                setTextColor(colTextDim)
+                textSize = 13f
+            })
+            return
+        }
+        for (e in list) addDlRow(root, e)
+        for (h in hist) addDlHistoryRow(root, h)
+    }
+
+    private fun addDlRow(root: LinearLayout, e: DlEntry) {
+        val t = e.task
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(0, dp(8), 0, dp(8))
+        }
+        box.addView(TextView(this).apply {
+            text = t.fileName
+            setTextColor(colTextMain)
+            textSize = 14f
+            setTypeface(typeface, android.graphics.Typeface.BOLD)
+        })
+        var infoTxt = dlInfoText(t)
+        if (t.state == DlState.DONE && !e.savedLabel.isNullOrBlank()) infoTxt += "\n" + e.savedLabel
+        if (!e.note.isNullOrBlank()) infoTxt += "\n" + e.note
+        box.addView(TextView(this).apply {
+            text = infoTxt
+            setTextColor(colTextDim)
+            textSize = 12f
+        })
+        if (t.state == DlState.RUNNING || t.state == DlState.PAUSED || t.state == DlState.QUEUED) {
+            val pct = t.progressPct()
+            box.addView(ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
+                max = 100
+                progress = if (pct >= 0) pct else 0
+                isIndeterminate = pct < 0 && t.state == DlState.RUNNING
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { topMargin = dp(4) }
+            })
+        }
+        val btnRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        when (t.state) {
+            DlState.RUNNING -> {
+                btnRow.addView(dlBtn("Jeda") { t.pause() })
+                btnRow.addView(dlBtn("Batal") { t.cancel() })
+            }
+            DlState.QUEUED -> {
+                btnRow.addView(dlBtn("Batal") { t.cancel() })
+            }
+            DlState.PAUSED, DlState.FAILED -> {
+                btnRow.addView(dlBtn("Lanjut") {
+                    try { t.request.cookie = CookieManager.getInstance().getCookie(t.request.url) } catch (ex: Exception) { }
+                    t.requeue()
+                    DownloadHub.pump(this)
+                    ensureDownloadService()
+                })
+                btnRow.addView(dlBtn("Hapus") { t.deleteFilesOnly(); DownloadHub.removeEntry(e) })
+            }
+            DlState.DONE -> {
+                btnRow.addView(dlBtn("Buka") { openDlEntry(e) })
+                btnRow.addView(dlBtn("Hapus") { deleteDlEntry(e) })
+            }
+            DlState.CANCELLED -> {
+                btnRow.addView(dlBtn("Hapus") { DownloadHub.removeEntry(e) })
+            }
+        }
+        if (btnRow.childCount > 0) box.addView(btnRow)
+        root.addView(box)
+        root.addView(View(this).apply {
+            setBackgroundColor(colPill)
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 1)
+        })
+    }
+
+    private fun addDlHistoryRow(root: LinearLayout, h: DlHistoryItem) {
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(0, dp(8), 0, dp(8))
+        }
+        box.addView(TextView(this).apply {
+            text = h.name
+            setTextColor(colTextMain)
+            textSize = 14f
+            setTypeface(typeface, android.graphics.Typeface.BOLD)
+        })
+        box.addView(TextView(this).apply {
+            text = "Selesai • " + fmtDlBytes(h.size) + "\n" + h.label
+            setTextColor(colTextDim)
+            textSize = 12f
+        })
+        val btnRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        btnRow.addView(dlBtn("Buka") { openDlHistory(h) })
+        btnRow.addView(dlBtn("Hapus") { deleteDlHistory(h) })
+        box.addView(btnRow)
+        root.addView(box)
+        root.addView(View(this).apply {
+            setBackgroundColor(colPill)
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 1)
+        })
+    }
+
+    private fun openDlEntry(e: DlEntry) {
+        val uriStr = e.publishedUri
+        if (!uriStr.isNullOrBlank()) {
+            try {
+                val mime = e.task.request.mimeType
+                    ?: android.webkit.MimeTypeMap.getSingleton()
+                        .getMimeTypeFromExtension(e.task.fileName.substringAfterLast('.', "").lowercase())
+                    ?: "*/*"
+                val i = Intent(Intent.ACTION_VIEW).apply {
+                    setDataAndType(Uri.parse(uriStr), mime)
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                startActivity(i)
+                return
+            } catch (ex: Exception) { }
+        }
+        Toast.makeText(this, "Tersimpan di: " + (e.savedFilePath ?: e.savedLabel ?: "folder Download"), Toast.LENGTH_LONG).show()
+    }
+
+    private fun deleteDlEntry(e: DlEntry) {
+        try {
+            if (!e.publishedUri.isNullOrBlank()) contentResolver.delete(Uri.parse(e.publishedUri), null, null)
+        } catch (ex: Exception) { }
+        try {
+            if (!e.savedFilePath.isNullOrBlank()) java.io.File(e.savedFilePath!!).delete()
+        } catch (ex: Exception) { }
+        for (item in DownloadHub.history(this)) {
+            if ((e.publishedUri != null && item.uri == e.publishedUri) ||
+                (e.savedFilePath != null && item.path == e.savedFilePath)
+            ) DownloadHub.removeHistory(this, item)
+        }
+        DownloadHub.removeEntry(e)
+    }
+
+    private fun openDlHistory(h: DlHistoryItem) {
+        if (h.uri.isNotBlank()) {
+            try {
+                val mime = android.webkit.MimeTypeMap.getSingleton()
+                    .getMimeTypeFromExtension(h.name.substringAfterLast('.', "").lowercase()) ?: "*/*"
+                val i = Intent(Intent.ACTION_VIEW).apply {
+                    setDataAndType(Uri.parse(h.uri), mime)
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                startActivity(i)
+                return
+            } catch (ex: Exception) { }
+        }
+        Toast.makeText(this, "Tersimpan di: " + h.label, Toast.LENGTH_LONG).show()
+    }
+
+    private fun deleteDlHistory(h: DlHistoryItem) {
+        try { if (h.uri.isNotBlank()) contentResolver.delete(Uri.parse(h.uri), null, null) } catch (ex: Exception) { }
+        try { if (h.path.isNotBlank()) java.io.File(h.path).delete() } catch (ex: Exception) { }
+        DownloadHub.removeHistory(this, h)
     }
 
     private fun setFullscreen(on: Boolean) {
@@ -664,6 +925,9 @@ class MainActivity : Activity() {
                     tab.titleBtn.text = chipLabel(tab)
                 }
             }
+        }
+        web.setDownloadListener { dlUrl, dlUa, dlDisp, dlMime, dlLen ->
+            onDownloadStart(tab, dlUrl, dlUa, dlDisp, dlMime, dlLen)
         }
         web.setOnTouchListener { v, ev -> handlePull(v as WebView, ev); false }
     }
@@ -1544,7 +1808,7 @@ class MainActivity : Activity() {
     private fun showCloudServerDialog() {
         val et = EditText(this).apply {
             setText(cloudBase())
-            hint = "https://proyek.up.railway.app/?token=..."
+            hint = "https://proyek.up.railway.app/?token=<redacted>"
             setSingleLine(true)
         }
         AlertDialog.Builder(this)
@@ -2054,6 +2318,1056 @@ class MainActivity : Activity() {
         if (liveInstance === this) liveInstance = null
         tabs.forEach { it.web.destroy() }
         super.onDestroy()
+    }
+}
+
+
+
+// ================= MESIN DOWNLOAD (JVM murni, tanpa impor Android) =================
+// Download multi-thread ala 1DM+: satu berkas dipecah jadi sampai 32 segmen
+// paralel (HTTP Range), dengan tangga fallback otomatis 32 -> 16 -> 8 -> 1
+// kalau server menolak/mencekik koneksi paralel (HTTP 403/429/503 atau
+// koneksi gagal berulang). Kalau Range tidak didukung sama sekali: mode
+// tunggal satu koneksi. Berkas .part + sidecar JSON menyimpan progres per
+// segmen supaya unduhan bisa dilanjutkan (resume) setelah jeda / aplikasi
+// ditutup. Kelas-kelas di bagian ini sengaja hanya memakai java.* supaya
+// bisa diuji di JVM biasa.
+
+enum class DlState { QUEUED, RUNNING, PAUSED, DONE, FAILED, CANCELLED }
+
+data class DlRequest(
+    val url: String,
+    val fileName: String,
+    val userAgent: String? = null,
+    @Volatile var cookie: String? = null,
+    val referer: String? = null,
+    val mimeType: String? = null,
+    val knownSize: Long = -1
+)
+
+interface DlListener {
+    fun onDlState(t: DownloadTask) {}
+    fun onDlProgress(t: DownloadTask) {}
+}
+
+fun sanitizeFileName(raw: String?): String {
+    var n = (raw ?: "").substringAfterLast('/').substringAfterLast('\\').trim()
+    n = n.replace(Regex("[\\\\/:*?\"<>|\\p{Cntrl}]"), "_")
+    if (n.isBlank() || n == "." || n == "..") n = "download"
+    if (n.length > 120) {
+        val ext = if (n.contains('.')) "." + n.substringAfterLast('.').take(10) else ""
+        n = n.take(120 - ext.length) + ext
+    }
+    return n
+}
+
+class DlSegment(val start: Long, val end: Long, @Volatile var done: Long = 0) {
+    val length: Long get() = if (end >= start) end - start + 1 else 0
+    val complete: Boolean get() = done >= length
+}
+
+// Gerbang konkurensi dinamis: jumlah segmen yang boleh jalan bersamaan bisa
+// diturunkan di tengah jalan (tangga fallback) tanpa membunuh segmen yang
+// sedang mengalir.
+class DynGate(initial: Int) {
+    @Volatile var limit: Int = initial
+    private var active = 0
+    fun acquire(stop: () -> Boolean): Boolean {
+        synchronized(this) {
+            while (active >= limit) {
+                if (stop()) return false
+                try { (this as Object).wait(120) } catch (e: InterruptedException) { return false }
+            }
+            if (stop()) return false
+            active++
+            return true
+        }
+    }
+    fun release() {
+        synchronized(this) {
+            if (active > 0) active--
+            (this as Object).notifyAll()
+        }
+    }
+    fun poke() {
+        synchronized(this) { (this as Object).notifyAll() }
+    }
+    fun activeCount(): Int = synchronized(this) { active }
+}
+
+fun dlJsonEscape(s: String): String =
+    s.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n").replace("\r", "")
+
+fun dlJsonStr(json: String, key: String): String? {
+    val k = "\"" + key + "\":\""
+    val i = json.indexOf(k)
+    if (i < 0) return null
+    val sb = StringBuilder()
+    var j = i + k.length
+    while (j < json.length) {
+        val c = json[j]
+        if (c == '\\' && j + 1 < json.length) { sb.append(json[j + 1]); j += 2; continue }
+        if (c == '"') break
+        sb.append(c); j++
+    }
+    return sb.toString()
+}
+
+fun dlJsonLong(json: String, key: String): Long {
+    val k = "\"" + key + "\":"
+    val i = json.indexOf(k)
+    if (i < 0) return -1
+    var j = i + k.length
+    val sb = StringBuilder()
+    if (j < json.length && json[j] == '-') { sb.append('-'); j++ }
+    while (j < json.length && json[j].isDigit()) { sb.append(json[j]); j++ }
+    return sb.toString().toLongOrNull() ?: -1
+}
+
+class DlSidecarData(
+    val url: String, val fileName: String, val total: Long,
+    val etag: String?, val lastModified: String?, val mode: String,
+    val ua: String?, val referer: String?,
+    val segments: List<DlSegment>, val singleDone: Long
+)
+
+fun readDlSidecar(f: java.io.File): DlSidecarData? {
+    return try {
+        if (!f.exists()) return null
+        val json = f.readText(Charsets.UTF_8)
+        val url = dlJsonStr(json, "url") ?: return null
+        val segs = mutableListOf<DlSegment>()
+        val segArr = json.substringAfter("\"segments\":", "")
+        for (mm in Regex("\\[(\\d+),(\\d+),(\\d+)]").findAll(segArr)) {
+            segs.add(DlSegment(mm.groupValues[1].toLong(), mm.groupValues[2].toLong(), mm.groupValues[3].toLong()))
+        }
+        DlSidecarData(
+            url, dlJsonStr(json, "fileName") ?: "download", dlJsonLong(json, "total"),
+            dlJsonStr(json, "etag")?.ifEmpty { null }, dlJsonStr(json, "lastModified")?.ifEmpty { null },
+            dlJsonStr(json, "mode") ?: "multi",
+            dlJsonStr(json, "ua")?.ifEmpty { null }, dlJsonStr(json, "referer")?.ifEmpty { null },
+            segs, dlJsonLong(json, "singleDone")
+        )
+    } catch (e: Exception) { null }
+}
+
+class DownloadTask(
+    val id: String,
+    val request: DlRequest,
+    val workDir: java.io.File,
+    val maxSegments: Int = 32
+) {
+    @Volatile var state: DlState = DlState.QUEUED; private set
+    @Volatile var totalBytes: Long = if (request.knownSize > 0) request.knownSize else -1; private set
+    @Volatile var error: String? = null; private set
+    @Volatile var threadLimit: Int = 0; private set
+    @Volatile var fellBack: Boolean = false; private set
+    @Volatile var singleMode: Boolean = false; private set
+    @Volatile var listener: DlListener? = null
+
+    val fileName: String = sanitizeFileName(request.fileName)
+    val partFile: java.io.File get() = java.io.File(workDir, fileName + ".part")
+    val sidecarFile: java.io.File get() = java.io.File(workDir, fileName + ".part.json")
+
+    private val downloaded = java.util.concurrent.atomic.AtomicLong(0)
+    private val pauseReq = java.util.concurrent.atomic.AtomicBoolean(false)
+    private val cancelReq = java.util.concurrent.atomic.AtomicBoolean(false)
+    private val rangeBroken = java.util.concurrent.atomic.AtomicBoolean(false)
+    private val strikes = java.util.concurrent.atomic.AtomicInteger(0)
+    private val runningFlag = java.util.concurrent.atomic.AtomicBoolean(false)
+    private val activeConns = java.util.Collections.synchronizedSet(mutableSetOf<java.net.HttpURLConnection>())
+    private val sidecarLock = Object()
+    private var segments: MutableList<DlSegment> = mutableListOf()
+    private var gate: DynGate? = null
+    @Volatile private var segFailedMsg: String? = null
+    @Volatile private var speed: Long = 0
+    @Volatile private var lastEtag: String? = null
+    @Volatile private var lastLastMod: String? = null
+    private var sampleT = 0L
+    private var sampleB = 0L
+    private var lastProgressAt = 0L
+    private var lastSidecarAt = 0L
+    private var coordThread: Thread? = null
+
+    fun downloadedBytes(): Long = downloaded.get()
+    fun speedBps(): Long = speed
+    fun activeThreads(): Int = gate?.activeCount() ?: 0
+    fun segmentCount(): Int = segments.size
+    fun progressPct(): Int {
+        val t = totalBytes
+        if (t <= 0) return -1
+        return ((downloaded.get() * 100) / t).toInt().coerceIn(0, 100)
+    }
+    private fun stopRequested(): Boolean = pauseReq.get() || cancelReq.get()
+
+    fun start() {
+        if (!runningFlag.compareAndSet(false, true)) return
+        pauseReq.set(false); cancelReq.set(false); rangeBroken.set(false)
+        segFailedMsg = null; error = null
+        setState(DlState.RUNNING)
+        val th = Thread { runDownload() }
+        th.isDaemon = true
+        coordThread = th
+        th.start()
+    }
+
+    fun pause() {
+        if (state != DlState.RUNNING) return
+        pauseReq.set(true)
+        disconnectAll()
+        gate?.poke()
+    }
+
+    fun cancel() {
+        cancelReq.set(true)
+        disconnectAll()
+        gate?.poke()
+        if (!runningFlag.get()) {
+            deletePartFiles()
+            setState(DlState.CANCELLED)
+        }
+    }
+
+    fun requeue() {
+        if (state == DlState.PAUSED || state == DlState.FAILED) setState(DlState.QUEUED)
+    }
+
+    fun deleteFilesOnly() {
+        if (!runningFlag.get()) deletePartFiles()
+    }
+
+    // Dipakai DownloadHub.restore: isi ulang progres dari sidecar tanpa jalan.
+    fun primeRestored(segs: List<DlSegment>, total: Long, singleDone: Long, mode: String) {
+        segments = segs.toMutableList()
+        if (total > 0) totalBytes = total
+        if (mode == "single") {
+            singleMode = true
+            downloaded.set(singleDone)
+        } else {
+            downloaded.set(segs.sumOf { it.done })
+        }
+        state = DlState.PAUSED
+    }
+
+    private fun setState(s: DlState) {
+        state = s
+        try { listener?.onDlState(this) } catch (e: Exception) { }
+    }
+
+    private fun disconnectAll() {
+        val snap = synchronized(activeConns) { activeConns.toList() }
+        for (c in snap) try { c.disconnect() } catch (e: Exception) { }
+    }
+
+    private fun deletePartFiles() {
+        try { partFile.delete() } catch (e: Exception) { }
+        try { sidecarFile.delete() } catch (e: Exception) { }
+    }
+
+    private fun sleepQuiet(ms: Long) {
+        try { Thread.sleep(ms) } catch (e: InterruptedException) { }
+    }
+
+    private fun isThrottle(code: Int): Boolean = code == 403 || code == 429 || code == 503
+
+    private fun openConn(urlStr: String, range: String?): java.net.HttpURLConnection {
+        val conn = java.net.URL(urlStr).openConnection() as java.net.HttpURLConnection
+        conn.instanceFollowRedirects = true
+        conn.connectTimeout = 15000
+        conn.readTimeout = 30000
+        if (!request.userAgent.isNullOrBlank()) conn.setRequestProperty("User-Agent", request.userAgent)
+        if (!request.cookie.isNullOrBlank()) conn.setRequestProperty("Cookie", request.cookie)
+        if (!request.referer.isNullOrBlank()) conn.setRequestProperty("Referer", request.referer)
+        if (range != null) conn.setRequestProperty("Range", range)
+        activeConns.add(conn)
+        return conn
+    }
+
+    private class Probe(val total: Long, val ranges: Boolean, val etag: String?, val lastModified: String?)
+
+    private fun probeWithRetry(): Probe {
+        var attempt = 0
+        while (true) {
+            attempt++
+            val conn = openConn(request.url, "bytes=0-0")
+            try {
+                val code = conn.responseCode
+                val etag = conn.getHeaderField("ETag")?.ifEmpty { null }
+                val lastMod = conn.getHeaderField("Last-Modified")?.ifEmpty { null }
+                when {
+                    code == 206 -> {
+                        val cr = conn.getHeaderField("Content-Range") ?: ""
+                        val total = cr.substringAfter('/', "").trim().toLongOrNull() ?: -1
+                        return if (total > 0) Probe(total, true, etag, lastMod) else Probe(-1, false, etag, lastMod)
+                    }
+                    code == 200 -> return Probe(conn.contentLengthLong, false, etag, lastMod)
+                    isThrottle(code) && attempt < 4 -> {
+                        sleepQuiet(700)
+                        continue
+                    }
+                    else -> throw java.io.IOException("Server menjawab HTTP " + code)
+                }
+            } finally {
+                activeConns.remove(conn)
+                try { conn.disconnect() } catch (e: Exception) { }
+            }
+        }
+    }
+
+    private fun runDownload() {
+        try {
+            workDir.mkdirs()
+            val probe = probeWithRetry()
+            lastEtag = probe.etag
+            lastLastMod = probe.lastModified
+            if (cancelReq.get()) { deletePartFiles(); setState(DlState.CANCELLED); return }
+            if (pauseReq.get()) { setState(DlState.PAUSED); return }
+            if (probe.total > 0) totalBytes = probe.total
+            if (probe.ranges && probe.total > 0) runSegmented(probe) else runSingle(probe)
+        } catch (e: Exception) {
+            when {
+                cancelReq.get() -> { deletePartFiles(); setState(DlState.CANCELLED) }
+                pauseReq.get() -> { saveSidecarQuiet(); setState(DlState.PAUSED) }
+                else -> {
+                    error = (e.message ?: e.javaClass.simpleName).take(120)
+                    saveSidecarQuiet()
+                    setState(DlState.FAILED)
+                }
+            }
+        } finally {
+            runningFlag.set(false)
+            speed = 0
+        }
+    }
+
+    private fun runSegmented(probe: Probe) {
+        val total = probe.total
+        val saved = readDlSidecar(sidecarFile)
+        val canResume = saved != null && saved.mode == "multi" && saved.url == request.url &&
+            saved.total == total && saved.segments.isNotEmpty() &&
+            (saved.etag ?: "") == (probe.etag ?: "") &&
+            (saved.lastModified ?: "") == (probe.lastModified ?: "") &&
+            saved.segments.all { it.start >= 0 && it.end < total && it.done in 0..it.length } &&
+            partFile.exists()
+        segments = if (canResume) {
+            saved!!.segments.toMutableList()
+        } else {
+            val n = minOf(maxSegments, maxOf(1, ((total + SEG_MIN_BYTES - 1) / SEG_MIN_BYTES).toInt()))
+            val list = mutableListOf<DlSegment>()
+            var i = 0
+            while (i < n) {
+                val s = total * i / n
+                val e = total * (i + 1) / n - 1
+                if (e >= s) list.add(DlSegment(s, e, 0))
+                i++
+            }
+            // Berkas .part dialokasikan penuh di muka; tiap segmen menulis
+            // di offset-nya sendiri lewat RandomAccessFile.
+            java.io.RandomAccessFile(partFile, "rw").use { it.setLength(total) }
+            list
+        }
+        downloaded.set(segments.sumOf { it.done })
+        val par = minOf(maxSegments, maxOf(1, segments.size))
+        threadLimit = par
+        val g = DynGate(par)
+        gate = g
+        saveSidecar("multi")
+        notifyProgress(force = true)
+        val pool = java.util.concurrent.Executors.newFixedThreadPool(par)
+        try {
+            val futs = segments.filter { !it.complete }.map { seg ->
+                pool.submit(Runnable { segmentWorker(seg) })
+            }
+            pool.shutdown()
+            while (!pool.awaitTermination(150, java.util.concurrent.TimeUnit.MILLISECONDS)) {
+                if (stopRequested()) disconnectAll()
+            }
+            for (f in futs) { try { f.get() } catch (e: Exception) { } }
+        } finally {
+            try { pool.shutdownNow() } catch (e: Exception) { }
+        }
+        when {
+            cancelReq.get() -> { deletePartFiles(); setState(DlState.CANCELLED) }
+            pauseReq.get() -> { saveSidecar("multi"); setState(DlState.PAUSED) }
+            rangeBroken.get() -> {
+                // Server ternyata menolak Range di tengah jalan: mulai ulang
+                // bersih sebagai unduhan satu koneksi.
+                segments = mutableListOf()
+                try { partFile.delete() } catch (e: Exception) { }
+                try { sidecarFile.delete() } catch (e: Exception) { }
+                runSingle(probe)
+            }
+            segFailedMsg != null -> { error = segFailedMsg; saveSidecar("multi"); setState(DlState.FAILED) }
+            segments.all { it.complete } -> {
+                if (partFile.length() == total) {
+                    try { sidecarFile.delete() } catch (e: Exception) { }
+                    setState(DlState.DONE)
+                } else {
+                    error = "Ukuran berkas tidak cocok dengan server"
+                    setState(DlState.FAILED)
+                }
+            }
+            else -> { error = "Download berhenti di tengah jalan"; saveSidecar("multi"); setState(DlState.FAILED) }
+        }
+    }
+
+    private fun segmentWorker(seg: DlSegment) {
+        var hardFails = 0
+        while (!seg.complete && !stopRequested() && !rangeBroken.get()) {
+            val g = gate ?: return
+            if (!g.acquire { stopRequested() }) return
+            val before = seg.done
+            try {
+                val conn = openConn(request.url, "bytes=" + (seg.start + seg.done) + "-" + seg.end)
+                try {
+                    when (val code = conn.responseCode) {
+                        206 -> {
+                            // Sukses: kurangi tekanan penghitung cekik (bukan
+                            // reset keras — kalau tidak, di bawah cekik
+                            // berkelanjutan penghitung tidak pernah mencapai
+                            // ambang karena selalu ada segmen yang berhasil).
+                            strikes.updateAndGet { s -> if (s > 0) s - 1 else 0 }
+                            streamSegment(conn, seg)
+                        }
+                        200 -> rangeBroken.set(true)
+                        else -> {
+                            if (isThrottle(code)) {
+                                onThrottleStrike()
+                                sleepQuiet(700)
+                            } else {
+                                hardFails++
+                                sleepQuiet(450)
+                            }
+                        }
+                    }
+                } finally {
+                    activeConns.remove(conn)
+                    try { conn.disconnect() } catch (e: Exception) { }
+                }
+            } catch (e: Exception) {
+                if (stopRequested()) return
+                onConnFailure()
+                hardFails++
+                sleepQuiet(450)
+            } finally {
+                g.release()
+            }
+            if (seg.done > before) {
+                hardFails = 0
+            } else if (hardFails >= 5 && !stopRequested() && !rangeBroken.get()) {
+                segFailedMsg = "Satu segmen gagal berulang kali (jaringan/server)"
+                return
+            }
+        }
+    }
+
+    private fun streamSegment(conn: java.net.HttpURLConnection, seg: DlSegment) {
+        val raf = java.io.RandomAccessFile(partFile, "rw")
+        try {
+            raf.seek(seg.start + seg.done)
+            val ins = conn.inputStream
+            val buf = ByteArray(64 * 1024)
+            var remaining = seg.length - seg.done
+            while (remaining > 0 && !stopRequested()) {
+                val want = minOf(buf.size.toLong(), remaining).toInt()
+                val n = ins.read(buf, 0, want)
+                if (n < 0) break
+                if (n == 0) { sleepQuiet(10); continue }
+                raf.write(buf, 0, n)
+                seg.done += n
+                remaining -= n
+                downloaded.addAndGet(n.toLong())
+                notifyProgress()
+            }
+        } finally {
+            try { raf.close() } catch (e: Exception) { }
+        }
+    }
+
+    // Tangga fallback: kena cekik (403/429/503) atau koneksi gagal berulang
+    // -> turunkan jumlah thread yang boleh jalan bersamaan. Ada masa tenggang
+    // setelah tiap penurunan: segmen yang sudah terlanjur jalan harus sempat
+    // surut dulu, kalau tidak tangga akan anjlok sekaligus ke 1 hanya karena
+    // sisa antrean lama (terbukti di uji JVM: 12x 429 dari server membuat
+    // tangga jatuh 32 -> 16 -> 1 dalam 200 ms padahal server cuma sanggup 8).
+    @Volatile private var lastStepDownAt = 0L
+
+    private fun onThrottleStrike() {
+        if (System.currentTimeMillis() - lastStepDownAt < STEP_GRACE_MS) return
+        if (strikes.incrementAndGet() >= 5) { strikes.set(0); stepDown() }
+    }
+
+    private fun onConnFailure() {
+        if (System.currentTimeMillis() - lastStepDownAt < STEP_GRACE_MS) return
+        if (strikes.incrementAndGet() >= 6) { strikes.set(0); stepDown() }
+    }
+
+    private fun stepDown() {
+        val g = gate ?: return
+        val cur = g.limit
+        val next = when {
+            cur > 16 -> 16
+            cur > 8 -> 8
+            cur > 1 -> 1
+            else -> -1
+        }
+        if (next > 0) {
+            g.limit = next
+            threadLimit = next
+            fellBack = true
+            lastStepDownAt = System.currentTimeMillis()
+            strikes.set(0)
+            g.poke()
+            notifyProgress(force = true)
+        } else {
+            // Sudah 1 thread pun masih dicekik: serahkan ke mode tunggal.
+            rangeBroken.set(true)
+        }
+    }
+
+    private fun runSingle(probe: Probe) {
+        singleMode = true
+        threadLimit = 1
+        var attempt = 0
+        var finished = false
+        while (!finished) {
+            attempt++
+            if (stopRequested()) break
+            val conn = openConn(request.url, null)
+            try {
+                val code = conn.responseCode
+                if (isThrottle(code) && attempt < 6) {
+                    sleepQuiet(800)
+                    continue
+                }
+                if (code != 200 && code != 206) throw java.io.IOException("Server menjawab HTTP " + code)
+                val declaredTotal = if (probe.total > 0) probe.total else conn.contentLengthLong
+                if (declaredTotal > 0) totalBytes = declaredTotal
+                downloaded.set(0)
+                val out = java.io.BufferedOutputStream(java.io.FileOutputStream(partFile, false), 64 * 1024)
+                try {
+                    val ins = conn.inputStream
+                    val buf = ByteArray(64 * 1024)
+                    while (!stopRequested()) {
+                        val n = ins.read(buf)
+                        if (n < 0) break
+                        if (n == 0) { sleepQuiet(10); continue }
+                        out.write(buf, 0, n)
+                        downloaded.addAndGet(n.toLong())
+                        notifyProgress()
+                    }
+                    out.flush()
+                } finally {
+                    try { out.close() } catch (e: Exception) { }
+                }
+                finished = true
+            } catch (e: Exception) {
+                if (stopRequested()) break
+                if (attempt >= 3) throw e
+                sleepQuiet(700)
+            } finally {
+                activeConns.remove(conn)
+                try { conn.disconnect() } catch (e: Exception) { }
+            }
+        }
+        when {
+            cancelReq.get() -> { deletePartFiles(); setState(DlState.CANCELLED) }
+            pauseReq.get() -> { saveSidecar("single"); setState(DlState.PAUSED) }
+            totalBytes > 0 && downloaded.get() != totalBytes -> {
+                error = "Download terputus (" + downloaded.get() + "/" + totalBytes + " byte)"
+                saveSidecar("single")
+                setState(DlState.FAILED)
+            }
+            else -> {
+                try { sidecarFile.delete() } catch (e: Exception) { }
+                setState(DlState.DONE)
+            }
+        }
+    }
+
+    private fun notifyProgress(force: Boolean = false) {
+        val now = System.currentTimeMillis()
+        synchronized(this) {
+            if (!force && now - lastProgressAt < 200) return
+            if (sampleT == 0L) {
+                sampleT = now; sampleB = downloaded.get()
+            } else {
+                val dt = now - sampleT
+                if (dt >= 300) {
+                    val inst = (downloaded.get() - sampleB) * 1000 / dt
+                    speed = if (speed == 0L) inst else (speed * 3 + inst) / 4
+                    sampleT = now; sampleB = downloaded.get()
+                }
+            }
+            lastProgressAt = now
+        }
+        if ((force || now - lastSidecarAt >= 2000) && state == DlState.RUNNING && segments.isNotEmpty() && !singleMode) {
+            lastSidecarAt = now
+            saveSidecar("multi")
+        }
+        try { listener?.onDlProgress(this) } catch (e: Exception) { }
+    }
+
+    private fun saveSidecarQuiet() {
+        saveSidecar(if (singleMode) "single" else "multi")
+    }
+
+    private fun saveSidecar(mode: String) {
+        synchronized(sidecarLock) {
+            try {
+                workDir.mkdirs()
+                val sb = StringBuilder()
+                sb.append("{\"url\":\"").append(dlJsonEscape(request.url)).append("\"")
+                sb.append(",\"fileName\":\"").append(dlJsonEscape(fileName)).append("\"")
+                sb.append(",\"total\":").append(totalBytes)
+                sb.append(",\"etag\":\"").append(dlJsonEscape(lastEtag ?: "")).append("\"")
+                sb.append(",\"lastModified\":\"").append(dlJsonEscape(lastLastMod ?: "")).append("\"")
+                sb.append(",\"mode\":\"").append(mode).append("\"")
+                sb.append(",\"ua\":\"").append(dlJsonEscape(request.userAgent ?: "")).append("\"")
+                sb.append(",\"referer\":\"").append(dlJsonEscape(request.referer ?: "")).append("\"")
+                sb.append(",\"singleDone\":").append(if (mode == "single") downloaded.get() else 0)
+                sb.append(",\"segments\":[")
+                val snap = segments.toList()
+                for ((idx, s) in snap.withIndex()) {
+                    if (idx > 0) sb.append(",")
+                    sb.append("[").append(s.start).append(",").append(s.end).append(",").append(s.done).append("]")
+                }
+                sb.append("]}")
+                val tmp = java.io.File(workDir, fileName + ".part.json.tmp")
+                tmp.writeText(sb.toString(), Charsets.UTF_8)
+                if (!tmp.renameTo(sidecarFile)) {
+                    sidecarFile.writeText(sb.toString(), Charsets.UTF_8)
+                    tmp.delete()
+                }
+            } catch (e: Exception) { }
+        }
+    }
+
+    companion object {
+        const val SEG_MIN_BYTES: Long = 512L * 1024L
+        const val STEP_GRACE_MS: Long = 1500L
+
+        fun fromSidecar(workDir: java.io.File, sidecar: java.io.File): DownloadTask? {
+            val d = readDlSidecar(sidecar) ?: return null
+            val req = DlRequest(
+                d.url, d.fileName, d.ua, null, d.referer, null,
+                if (d.total > 0) d.total else -1
+            )
+            val t = DownloadTask("dl" + Math.abs(sidecar.absolutePath.hashCode()), req, workDir)
+            t.primeRestored(d.segments, d.total, d.singleDone, d.mode)
+            return t
+        }
+    }
+}
+
+// ================= LEM ANDROID UNTUK DOWNLOAD =================
+
+class DlEntry(val task: DownloadTask) {
+    @Volatile var publishedUri: String? = null
+    @Volatile var savedLabel: String? = null
+    @Volatile var savedFilePath: String? = null
+    @Volatile var note: String? = null
+}
+
+data class DlHistoryItem(
+    val name: String, val uri: String, val label: String,
+    val path: String, val size: Long, val time: Long
+)
+
+fun fmtDlBytes(b: Long): String {
+    if (b < 0) return "?"
+    if (b < 1024) return b.toString() + " B"
+    val units = arrayOf("KB", "MB", "GB", "TB")
+    var v = b.toDouble()
+    var u = -1
+    while (v >= 1024 && u < units.size - 1) { v /= 1024; u++ }
+    return String.format(java.util.Locale.US, "%.1f %s", v, units[maxOf(u, 0)])
+}
+
+fun dedupeDlName(base: String, exists: (String) -> Boolean): String {
+    if (!exists(base)) return base
+    val dot = base.lastIndexOf('.')
+    val stem = if (dot > 0) base.substring(0, dot) else base
+    val ext = if (dot > 0) base.substring(dot) else ""
+    var i = 1
+    while (true) {
+        val cand = stem + " (" + i + ")" + ext
+        if (!exists(cand)) return cand
+        i++
+    }
+}
+
+fun uniqueMediaDownloadName(ctx: Context, base: String): String {
+    val existing = mutableSetOf<String>()
+    try {
+        ctx.contentResolver.query(
+            MediaStore.Downloads.EXTERNAL_CONTENT_URI,
+            arrayOf(MediaStore.Downloads.DISPLAY_NAME), null, null, null
+        )?.use { c ->
+            val idx = c.getColumnIndex(MediaStore.Downloads.DISPLAY_NAME)
+            while (c.moveToNext()) {
+                if (idx >= 0) existing.add(c.getString(idx) ?: "")
+            }
+        }
+    } catch (e: Exception) { }
+    return dedupeDlName(base) { it in existing }
+}
+
+// Pindahkan .part yang sudah selesai ke folder Download publik:
+// API 29+ lewat MediaStore, API 26-28 tulis langsung (perlu izin storage;
+// tanpa izin berkas final tetap disimpan di folder aplikasi).
+fun publishDownload(ctx: Context, entry: DlEntry) {
+    val task = entry.task
+    val part = task.partFile
+    if (!part.exists()) {
+        entry.note = "Berkas .part tidak ditemukan"
+        return
+    }
+    val mime = task.request.mimeType?.takeIf { it.isNotBlank() }
+        ?: android.webkit.MimeTypeMap.getSingleton()
+            .getMimeTypeFromExtension(task.fileName.substringAfterLast('.', "").lowercase())
+        ?: "application/octet-stream"
+    try {
+        if (Build.VERSION.SDK_INT >= 29) {
+            val resolver = ctx.contentResolver
+            val name = uniqueMediaDownloadName(ctx, task.fileName)
+            val values = ContentValues().apply {
+                put(MediaStore.Downloads.DISPLAY_NAME, name)
+                put(MediaStore.Downloads.MIME_TYPE, mime)
+                put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS)
+                put(MediaStore.Downloads.IS_PENDING, 1)
+            }
+            val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                ?: throw java.io.IOException("MediaStore menolak berkas baru")
+            val ok = resolver.openOutputStream(uri)?.use { out ->
+                java.io.FileInputStream(part).use { ins -> ins.copyTo(out, 64 * 1024) }
+                true
+            } ?: false
+            if (!ok) throw java.io.IOException("Gagal menulis ke MediaStore")
+            val doneVals = ContentValues().apply { put(MediaStore.Downloads.IS_PENDING, 0) }
+            resolver.update(uri, doneVals, null, null)
+            entry.publishedUri = uri.toString()
+            entry.savedLabel = "Download/" + name
+            try { part.delete() } catch (e: Exception) { }
+            DownloadHub.addHistory(ctx, DlHistoryItem(name, uri.toString(), entry.savedLabel ?: name, "", task.totalBytes, System.currentTimeMillis()))
+        } else {
+            val granted = ctx.checkSelfPermission("android.permission.WRITE_EXTERNAL_STORAGE") ==
+                android.content.pm.PackageManager.PERMISSION_GRANTED
+            val pubDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+            if (granted && pubDir != null) {
+                val name = dedupeDlName(task.fileName) { java.io.File(pubDir, it).exists() }
+                val dest = java.io.File(pubDir, name)
+                java.io.FileInputStream(part).use { ins ->
+                    java.io.FileOutputStream(dest).use { out -> ins.copyTo(out, 64 * 1024) }
+                }
+                try { part.delete() } catch (e: Exception) { }
+                entry.savedLabel = "Download/" + name
+                entry.savedFilePath = dest.absolutePath
+                DownloadHub.addHistory(ctx, DlHistoryItem(name, "", entry.savedLabel ?: name, dest.absolutePath, task.totalBytes, System.currentTimeMillis()))
+            } else {
+                val dir = DownloadHub.workDir(ctx).parentFile ?: DownloadHub.workDir(ctx)
+                val name = dedupeDlName(task.fileName) { java.io.File(dir, it).exists() }
+                val dest = java.io.File(dir, name)
+                if (!part.renameTo(dest)) {
+                    java.io.FileInputStream(part).use { ins ->
+                        java.io.FileOutputStream(dest).use { out -> ins.copyTo(out, 64 * 1024) }
+                    }
+                    try { part.delete() } catch (e: Exception) { }
+                }
+                entry.savedLabel = dest.absolutePath
+                entry.savedFilePath = dest.absolutePath
+                entry.note = "Izin penyimpanan belum ada — berkas disimpan di folder aplikasi"
+                DownloadHub.addHistory(ctx, DlHistoryItem(name, "", dest.absolutePath, dest.absolutePath, task.totalBytes, System.currentTimeMillis()))
+            }
+        }
+    } catch (e: Exception) {
+        entry.note = "Gagal memindah ke folder Download: " + (e.message ?: "").take(60)
+    }
+}
+
+object DlNotify {
+    fun ensureChannel(ctx: Context) {
+        try {
+            val nm = ctx.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            if (nm.getNotificationChannel("downloads") == null) {
+                nm.createNotificationChannel(NotificationChannel("downloads", "Download", NotificationManager.IMPORTANCE_LOW))
+            }
+        } catch (e: Exception) { }
+    }
+
+    fun done(ctx: Context, entry: DlEntry) {
+        post(ctx, entry, "Download selesai", entry.task.fileName + (if (!entry.savedLabel.isNullOrBlank()) " — " + entry.savedLabel else ""))
+    }
+
+    fun failed(ctx: Context, entry: DlEntry) {
+        post(ctx, entry, "Download gagal", entry.task.fileName + " — " + (entry.task.error ?: ""))
+    }
+
+    private fun post(ctx: Context, entry: DlEntry, title: String, text: String) {
+        try {
+            ensureChannel(ctx)
+            val pi = PendingIntent.getActivity(
+                ctx, entry.task.id.hashCode(),
+                Intent(ctx, MainActivity::class.java),
+                PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+            )
+            val n = Notification.Builder(ctx, "downloads")
+                .setContentTitle(title)
+                .setContentText(text)
+                .setSmallIcon(android.R.drawable.stat_sys_download_done)
+                .setContentIntent(pi)
+                .setAutoCancel(true)
+                .build()
+            val nm = ctx.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            nm.notify(2000 + (entry.task.id.hashCode() and 0x3FF), n)
+        } catch (e: Exception) { }
+    }
+}
+
+object DownloadHub {
+    val entries = java.util.Collections.synchronizedList(mutableListOf<DlEntry>())
+    private val idCounter = java.util.concurrent.atomic.AtomicInteger(0)
+    @Volatile var appCtx: Context? = null
+        private set
+    @Volatile private var restored = false
+
+    fun init(ctx: Context) {
+        if (appCtx == null) appCtx = ctx.applicationContext
+    }
+
+    fun workDir(ctx: Context): java.io.File {
+        val base = ctx.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS)
+            ?: java.io.File(ctx.filesDir, "downloads")
+        val d = java.io.File(base, "parts")
+        if (!d.exists()) d.mkdirs()
+        return d
+    }
+
+    fun enqueue(ctx: Context, req: DlRequest): DlEntry {
+        init(ctx)
+        val id = "dl" + System.currentTimeMillis() + "_" + idCounter.incrementAndGet()
+        val task = DownloadTask(id, req, workDir(ctx))
+        val entry = DlEntry(task)
+        wireTask(ctx, entry)
+        synchronized(entries) { entries.add(0, entry) }
+        pump(ctx)
+        return entry
+    }
+
+    private fun wireTask(ctx: Context, entry: DlEntry) {
+        entry.task.listener = object : DlListener {
+            override fun onDlState(t: DownloadTask) {
+                val c = ctx.applicationContext
+                if (t.state == DlState.DONE) {
+                    publishDownload(c, entry)
+                    DlNotify.done(c, entry)
+                } else if (t.state == DlState.FAILED) {
+                    DlNotify.failed(c, entry)
+                }
+                pump(c)
+            }
+        }
+    }
+
+    // Maksimal 3 berkas jalan bersamaan; sisanya mengantre sebagai QUEUED.
+    fun pump(ctx: Context) {
+        val snapshot = synchronized(entries) { entries.toList() }
+        var running = snapshot.count { it.task.state == DlState.RUNNING }
+        for (e in snapshot) {
+            if (running >= 3) break
+            if (e.task.state == DlState.QUEUED) {
+                e.task.start()
+                running++
+            }
+        }
+    }
+
+    fun restore(ctx: Context) {
+        init(ctx)
+        if (restored) return
+        restored = true
+        try {
+            val dir = workDir(ctx)
+            val files = dir.listFiles { f -> f.name.endsWith(".part.json") } ?: return
+            for (f in files) {
+                val t = DownloadTask.fromSidecar(dir, f) ?: continue
+                val dup = synchronized(entries) { entries.any { it.task.fileName == t.fileName } }
+                if (dup) continue
+                try { t.request.cookie = CookieManager.getInstance().getCookie(t.request.url) } catch (e: Exception) { }
+                val entry = DlEntry(t)
+                wireTask(ctx, entry)
+                synchronized(entries) { entries.add(entry) }
+            }
+        } catch (e: Exception) { }
+    }
+
+    fun removeEntry(entry: DlEntry) {
+        synchronized(entries) { entries.remove(entry) }
+    }
+
+    private fun prefs(ctx: Context) = ctx.getSharedPreferences("webmini", Context.MODE_PRIVATE)
+
+    fun history(ctx: Context): List<DlHistoryItem> {
+        return try {
+            val raw = prefs(ctx).getString("dl_history", "") ?: ""
+            if (raw.isBlank()) return emptyList()
+            val arr = org.json.JSONArray(raw)
+            val out = mutableListOf<DlHistoryItem>()
+            for (i in 0 until arr.length()) {
+                val o = arr.getJSONObject(i)
+                out.add(
+                    DlHistoryItem(
+                        o.optString("name"), o.optString("uri"), o.optString("label"),
+                        o.optString("path"), o.optLong("size"), o.optLong("time")
+                    )
+                )
+            }
+            out
+        } catch (e: Exception) { emptyList() }
+    }
+
+    private fun saveHistory(ctx: Context, items: List<DlHistoryItem>) {
+        try {
+            val arr = org.json.JSONArray()
+            for (h in items) {
+                val o = org.json.JSONObject()
+                o.put("name", h.name); o.put("uri", h.uri); o.put("label", h.label)
+                o.put("path", h.path); o.put("size", h.size); o.put("time", h.time)
+                arr.put(o)
+            }
+            prefs(ctx).edit().putString("dl_history", arr.toString()).apply()
+        } catch (e: Exception) { }
+    }
+
+    fun addHistory(ctx: Context, item: DlHistoryItem) {
+        val l = history(ctx).toMutableList()
+        l.add(0, item)
+        while (l.size > 50) l.removeAt(l.size - 1)
+        saveHistory(ctx, l)
+    }
+
+    fun removeHistory(ctx: Context, item: DlHistoryItem) {
+        saveHistory(ctx, history(ctx).filter { !(it.uri == item.uri && it.path == item.path && it.time == item.time) })
+    }
+}
+
+// Layanan latar depan untuk download: unduhan 38 MB+ tetap jalan walau
+// pengguna pindah tab / aplikasi atau layar mati. Notifikasi progres punya
+// aksi Jeda / Batal untuk unduhan aktif pertama.
+class DownloadService : Service() {
+    @Volatile private var upRunning = false
+    private var upThread: Thread? = null
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onCreate() {
+        super.onCreate()
+        DlNotify.ensureChannel(this)
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        DownloadHub.init(this)
+        when (intent?.action) {
+            ACT_PAUSE -> findEntry(intent.getStringExtra(EXTRA_ID))?.task?.pause()
+            ACT_RESUME -> findEntry(intent.getStringExtra(EXTRA_ID))?.let {
+                it.task.requeue()
+                DownloadHub.pump(this)
+            }
+            ACT_CANCEL -> findEntry(intent.getStringExtra(EXTRA_ID))?.task?.cancel()
+        }
+        startForeground(NOTIF_ID, buildNotification())
+        startUpdater()
+        return START_STICKY
+    }
+
+    private fun findEntry(id: String?): DlEntry? {
+        if (id == null) return null
+        return synchronized(DownloadHub.entries) { DownloadHub.entries.firstOrNull { it.task.id == id } }
+    }
+
+    private fun startUpdater() {
+        if (upThread?.isAlive == true) return
+        upRunning = true
+        val th = Thread {
+            while (upRunning) {
+                try { Thread.sleep(1000) } catch (e: Exception) { }
+                if (!upRunning) break
+                try {
+                    DownloadHub.pump(this)
+                    val anyActive = synchronized(DownloadHub.entries) {
+                        DownloadHub.entries.any { it.task.state == DlState.RUNNING || it.task.state == DlState.QUEUED }
+                    }
+                    if (!anyActive) {
+                        upRunning = false
+                        try { stopForeground(true) } catch (e: Exception) { }
+                        stopSelf()
+                        break
+                    }
+                    val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+                    nm.notify(NOTIF_ID, buildNotification())
+                } catch (e: Exception) { }
+            }
+        }
+        th.isDaemon = true
+        upThread = th
+        th.start()
+    }
+
+    private fun buildNotification(): Notification {
+        val list = synchronized(DownloadHub.entries) { DownloadHub.entries.toList() }
+        val running = list.filter { it.task.state == DlState.RUNNING }
+        val queued = list.count { it.task.state == DlState.QUEUED }
+        val first = running.firstOrNull()
+        val text: String
+        val pct: Int
+        if (first != null) {
+            pct = first.task.progressPct()
+            val more = running.size + queued - 1
+            text = first.task.fileName + " • " + fmtDlBytes(first.task.downloadedBytes()) +
+                (if (first.task.totalBytes > 0) " / " + fmtDlBytes(first.task.totalBytes) else "") +
+                (if (more > 0) " • +" + more + " lain" else "")
+        } else {
+            text = "Menyiapkan download…"
+            pct = -1
+        }
+        val openPi = PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE)
+        val b = Notification.Builder(this, "downloads")
+            .setContentTitle("d2browser — Download")
+            .setContentText(text)
+            .setSmallIcon(android.R.drawable.stat_sys_download)
+            .setContentIntent(openPi)
+            .setOngoing(true)
+            .setOnlyAlertOnce(true)
+        if (pct >= 0) b.setProgress(100, pct, false) else b.setProgress(0, 0, true)
+        if (first != null) {
+            val pausePi = PendingIntent.getService(
+                this, 11,
+                Intent(this, DownloadService::class.java).apply { action = ACT_PAUSE; putExtra(EXTRA_ID, first.task.id) },
+                PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+            )
+            val cancelPi = PendingIntent.getService(
+                this, 12,
+                Intent(this, DownloadService::class.java).apply { action = ACT_CANCEL; putExtra(EXTRA_ID, first.task.id) },
+                PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+            )
+            b.addAction(android.R.drawable.ic_media_pause, "Jeda", pausePi)
+            b.addAction(android.R.drawable.ic_delete, "Batal", cancelPi)
+        }
+        return b.build()
+    }
+
+    override fun onDestroy() {
+        upRunning = false
+        upThread?.interrupt()
+        super.onDestroy()
+    }
+
+    companion object {
+        const val NOTIF_ID = 8
+        const val ACT_PAUSE = "com.dfathu.webmini.DL_PAUSE"
+        const val ACT_RESUME = "com.dfathu.webmini.DL_RESUME"
+        const val ACT_CANCEL = "com.dfathu.webmini.DL_CANCEL"
+        const val EXTRA_ID = "dl_id"
     }
 }
 
