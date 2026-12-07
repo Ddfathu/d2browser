@@ -6,9 +6,9 @@ JDK=~/android-toolchain/jdk17
 KOTLINC=~/android-toolchain/kotlinc/bin/kotlinc
 BT=~/android-toolchain/sdk/build-tools/34.0.0
 AJ=~/android-toolchain/sdk/platforms/android-34/android.jar
-KEYSTORE=~/webmini-signing/webmini.keystore   # keystore kamu sendiri
-VERSION_CODE=55
-VERSION_NAME=1.54
+KEYSTORE=~/workspace/webmini-signing/webmini.keystore   # keystore kamu sendiri
+VERSION_CODE=56
+VERSION_NAME=1.55
 
 export JAVA_HOME=$JDK PATH=$JDK/bin:$PATH
 cd "$(dirname "$0")"
@@ -31,6 +31,6 @@ cp build/base.apk build/unsigned.apk
 zip -q build/unsigned.apk assets/eruda.js
 # 6) align + sign
 $BT/zipalign -f 4 build/unsigned.apk build/aligned.apk
-$BT/apksigner sign --ks $KEYSTORE --out d2browser-v$VERSION_NAME.apk build/aligned.apk
+$BT/apksigner sign --ks $KEYSTORE --ks-pass pass:webmini2026 --key-pass pass:webmini2026 --out d2browser-v$VERSION_NAME.apk build/aligned.apk
 $BT/apksigner verify d2browser-v$VERSION_NAME.apk
 echo "OK -> d2browser-v$VERSION_NAME.apk"
