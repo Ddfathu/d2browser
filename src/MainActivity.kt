@@ -406,6 +406,7 @@ class MainActivity : Activity() {
         menu.menu.add(0, 17, 0, "🔑 Buat Kunci Relay (daftar)")
         menu.menu.add(0, 18, 0, "Interval cek relay: " + pollSeconds() + " detik")
         menu.menu.add(0, 19, 0, "\u2601 Mode Cloud: " + if (cloudOn) "ON" else "OFF")
+        menu.menu.add(0, 21, 0, "\u21bb Restart Remote")
         menu.menu.add(0, 20, 0, "Server Cloud (URL Railway)\u2026")
         menu.setOnMenuItemClickListener { item ->
             when (item.itemId) {
@@ -442,7 +443,18 @@ class MainActivity : Activity() {
                     }
                 }
                 15 -> {
-                    Toast.makeText(this, "Remote: " + remoteStatus, Toast.LENGTH_LONG).show()
+                    val beat = prefs.getLong("svc_beat", 0)
+                    val okT = prefs.getLong("svc_ok", 0)
+                    val nowT = System.currentTimeMillis()
+                    val beatTxt = if (beat > 0) ((nowT - beat) / 1000).toString() + " detik lalu" else "belum ada"
+                    val okTxt = if (okT > 0) ((nowT - okT) / 1000).toString() + " detik lalu" else "belum pernah"
+                    val errT = prefs.getString("svc_err", "") ?: ""
+                    val msg = "Detak layanan: " + beatTxt + "\nFetch relay sukses: " + okTxt + "\nDiselamatkan pengawas: " + prefs.getInt("svc_rst", 0) + "x" + (if (errT.isNotEmpty()) "\nError terakhir: " + errT else "") + "\nStatus: " + remoteStatus
+                    AlertDialog.Builder(this).setTitle("Status Remote").setMessage(msg).setPositiveButton("OK", null).show()
+                }
+                21 -> {
+                    restartRemote()
+                    Toast.makeText(this, "Remote di-restart", Toast.LENGTH_SHORT).show()
                 }
                 16 -> {
                     showRemoteServerDialog()
@@ -1606,6 +1618,24 @@ class MainActivity : Activity() {
         return prefs.getInt("remote_poll_s", 2).coerceIn(2, 120)
     }
 
+    private fun restartRemote() {
+        try { stopService(Intent(this, RemoteService::class.java)) } catch (e: Exception) { }
+        remoteStatus = "restart\u2026"
+        Handler(Looper.getMainLooper()).postDelayed({
+            if (prefs.getBoolean("remote_on", false)) startRemote()
+        }, 700)
+    }
+
+    override fun onResume() {
+        super.onResume()
+        try {
+            if (prefs.getBoolean("remote_on", false)) {
+                val beat = prefs.getLong("svc_beat", 0)
+                if (beat > 0 && System.currentTimeMillis() - beat > 60000) restartRemote()
+            }
+        } catch (e: Exception) { }
+    }
+
     private fun startRemote() {
         if (relayBase().isBlank()) {
             remoteOn = false
@@ -2029,6 +2059,8 @@ class RemoteService : Service() {
     @Volatile private var lastLoopError = ""
     @Volatile private var loopGen = 0
     private var watchdogThread: Thread? = null
+    @Volatile private var lastOkFetch = 0L
+    private val netExec = java.util.concurrent.Executors.newCachedThreadPool()
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -2099,6 +2131,14 @@ class RemoteService : Service() {
     private fun svcBase(): String = (svcPrefs().getString("remote_base", "") ?: "").trim().trimEnd('/')
     private fun svcPollSeconds(): Int = svcPrefs().getInt("remote_poll_s", 2).coerceIn(2, 120)
 
+    private fun httpGetSafe(url: String): String {
+        return try {
+            netExec.submit(java.util.concurrent.Callable<String> { httpGet(url) }).get(12, java.util.concurrent.TimeUnit.SECONDS)
+        } catch (e: Exception) {
+            throw java.net.ConnectException("stuck/gagal: " + e.javaClass.simpleName)
+        }
+    }
+
     private fun httpGet(url: String): String {
         val conn = (java.net.URL(url).openConnection() as java.net.HttpURLConnection).apply {
             connectTimeout = 10000
@@ -2109,6 +2149,12 @@ class RemoteService : Service() {
     }
 
     private fun postRes(line: String) {
+        try {
+            netExec.submit(Runnable { postResRaw(line) }).get(12, java.util.concurrent.TimeUnit.SECONDS)
+        } catch (e: Exception) { }
+    }
+
+    private fun postResRaw(line: String) {
         try {
             val base = svcBase()
             if (base.isBlank()) return
@@ -2153,7 +2199,8 @@ class RemoteService : Service() {
             try {
                 val base = svcBase()
                 if (base.isNotBlank()) {
-                    val raw = httpGet(base + "/cmd")
+                    val raw = httpGetSafe(base + "/cmd")
+                    lastOkFetch = System.currentTimeMillis()
                     val msg = try { org.json.JSONObject(raw).optString("cmd", "") } catch (e: Exception) { "" }
                     pollCount++
                     if (msg.isNotBlank()) {
@@ -2162,7 +2209,7 @@ class RemoteService : Service() {
                     val nowHb = System.currentTimeMillis()
                     if (nowHb - lastHb >= 15000) {
                         lastHb = nowHb
-                        postRes("HB " + nowHb + " poll=" + pollCount + " ui=" + (if (MainActivity.liveInstance != null) "1" else "0") + " last=" + lastCmdId + " rst=" + loopRestarts + (if (lastLoopError.isNotEmpty()) " err=" + lastLoopError else ""))
+                        postRes("HB " + nowHb + " poll=" + pollCount + " ui=" + (if (MainActivity.liveInstance != null) "1" else "0") + " last=" + lastCmdId + " rst=" + loopRestarts + (if (lastLoopError.isNotEmpty()) " err=" + lastLoopError else "") + " ok=" + (if (lastOkFetch > 0) ((nowHb - lastOkFetch) / 1000).toString() else "-"))
                     }
                     if (msg.isNotBlank()) {
                         val act = MainActivity.liveInstance
@@ -2179,6 +2226,9 @@ class RemoteService : Service() {
                             }
                         }
                     }
+                    try {
+                        svcPrefs().edit().putLong("svc_beat", System.currentTimeMillis()).putString("svc_err", lastLoopError).putInt("svc_rst", loopRestarts).putLong("svc_ok", lastOkFetch).apply()
+                    } catch (e: Exception) { }
                 }
             } catch (t: Throwable) { lastLoopError = t.javaClass.simpleName }
             try { Thread.sleep(svcPollSeconds() * 1000L) } catch (e: Exception) { }
