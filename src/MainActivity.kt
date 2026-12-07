@@ -2,6 +2,7 @@ package com.dfathu.webmini
 
 import android.app.Activity
 import android.app.AlertDialog
+import android.app.Dialog
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -25,9 +26,12 @@ import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
 import android.text.Editable
+import android.text.TextUtils
 import android.text.TextWatcher
+import android.view.Gravity
 import android.view.KeyEvent
 import android.view.View
+import android.view.WindowManager
 import android.view.inputmethod.EditorInfo
 import android.webkit.CookieManager
 import android.webkit.WebChromeClient
@@ -395,6 +399,7 @@ class MainActivity : Activity() {
         val menu = PopupMenu(this, anchor)
         menu.menu.add(0, 1, 0, "Tab baru")
         menu.menu.add(0, 2, 0, "Muat ulang")
+        menu.menu.add(0, 22, 0, "Download")
         menu.menu.add(0, 3, 0, "Maju →")
         menu.menu.add(0, 4, 0, if (fullscreen) "Keluar layar penuh" else "Layar penuh")
         menu.menu.add(0, 5, 0, "Jadikan browser default")
@@ -412,7 +417,6 @@ class MainActivity : Activity() {
         menu.menu.add(0, 17, 0, "Buat URL Server Remot")
         menu.menu.add(0, 18, 0, "Interval cek relay: " + pollSeconds() + " detik")
         menu.menu.add(0, 19, 0, "\u2601 Mode Cloud: " + if (cloudOn) "ON" else "OFF")
-        menu.menu.add(0, 22, 0, "Download")
         menu.menu.add(0, 21, 0, "\u21bb Restart Remote")
         menu.menu.add(0, 20, 0, "Server Cloud (URL Railway)\u2026")
         menu.setOnMenuItemClickListener { item ->
@@ -520,9 +524,28 @@ class MainActivity : Activity() {
             return
         }
         if (!lower.startsWith("http://") && !lower.startsWith("https://")) return
-        val name = try { android.webkit.URLUtil.guessFileName(url, contentDisposition, mimetype) } catch (e: Exception) { null } ?: "download"
+        val guess = try { android.webkit.URLUtil.guessFileName(url, contentDisposition, mimetype) } catch (e: Exception) { null } ?: "download"
+        val name = cleanDlFileName(guess, mimetype)
         val cookie = try { CookieManager.getInstance().getCookie(url) } catch (e: Exception) { null }
         val req = DlRequest(url, name, userAgent, cookie, tab.web.url, mimetype, if (contentLength > 0) contentLength else -1)
+        // Cek duplikat ala Chrome: nama yang sama sudah ada (atau sedang
+        // diunduh) -> tanya dulu, jangan langsung mulai diam-diam.
+        val dupMsg = duplicateDlMessage(name)
+        if (dupMsg == null) {
+            startDlNow(req, name)
+        } else {
+            AlertDialog.Builder(this)
+                .setTitle("File sudah ada")
+                .setMessage(dupMsg)
+                .setPositiveButton("Download ulang") { _, _ -> startDlNow(req, name) }
+                .setNegativeButton("Batal") { _, _ ->
+                    Toast.makeText(this, "Download dibatalkan", Toast.LENGTH_SHORT).show()
+                }
+                .show()
+        }
+    }
+
+    private fun startDlNow(req: DlRequest, name: String) {
         DownloadHub.enqueue(this, req)
         ensureDownloadService()
         if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission("android.permission.POST_NOTIFICATIONS") != android.content.pm.PackageManager.PERMISSION_GRANTED) {
@@ -531,7 +554,49 @@ class MainActivity : Activity() {
         if (Build.VERSION.SDK_INT < 29 && checkSelfPermission("android.permission.WRITE_EXTERNAL_STORAGE") != android.content.pm.PackageManager.PERMISSION_GRANTED) {
             try { requestPermissions(arrayOf("android.permission.WRITE_EXTERNAL_STORAGE"), 7703) } catch (e: Exception) { }
         }
-        Toast.makeText(this, "Download dimulai: " + sanitizeFileName(name), Toast.LENGTH_SHORT).show()
+        Toast.makeText(this, "Download dimulai: " + name, Toast.LENGTH_SHORT).show()
+    }
+
+    // Pesan konfirmasi kalau nama berkas sudah dipakai: oleh unduhan yang
+    // sedang aktif, atau oleh berkas selesai di folder Download (riwayat
+    // aplikasi + MediaStore). null = tidak ada duplikat.
+    private fun duplicateDlMessage(name: String): String? {
+        val active = synchronized(DownloadHub.entries) {
+            DownloadHub.entries.any {
+                it.task.fileName == name &&
+                    (it.task.state == DlState.QUEUED || it.task.state == DlState.RUNNING || it.task.state == DlState.PAUSED)
+            }
+        }
+        if (active) {
+            return "File \"" + name + "\" sedang diunduh. Download ulang? " +
+                "Hasilnya akan disimpan sebagai file baru dengan nama bernomor."
+        }
+        val finished = DownloadHub.history(this).any { it.name == name } ||
+            mediaDownloadExists(name) || publicDownloadExists(name)
+        if (finished) {
+            return "File \"" + name + "\" sudah ada di folder Download. Download ulang? " +
+                "Hasilnya akan disimpan sebagai file baru dengan nama bernomor."
+        }
+        return null
+    }
+
+    private fun mediaDownloadExists(name: String): Boolean {
+        if (Build.VERSION.SDK_INT < 29) return false
+        return try {
+            contentResolver.query(
+                MediaStore.Downloads.EXTERNAL_CONTENT_URI,
+                arrayOf(MediaStore.Downloads.DISPLAY_NAME),
+                MediaStore.Downloads.DISPLAY_NAME + " = ?",
+                arrayOf(name), null
+            )?.use { it.moveToFirst() } ?: false
+        } catch (e: Exception) { false }
+    }
+
+    private fun publicDownloadExists(name: String): Boolean {
+        return try {
+            val dir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+            dir != null && java.io.File(dir, name).exists()
+        } catch (e: Exception) { false }
     }
 
     private fun ensureDownloadService() {
@@ -543,13 +608,109 @@ class MainActivity : Activity() {
 
     private fun dlBtn(label: String, onClick: () -> Unit): Button = Button(this).apply {
         text = label
-        textSize = 11f
+        isAllCaps = false
+        textSize = 12f
+        setTextColor(colTextMain)
+        background = GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = dp(16).toFloat()
+            setColor(colTabOn)
+        }
         minWidth = 0
         minimumWidth = 0
         minHeight = 0
         minimumHeight = 0
-        setPadding(dp(12), dp(4), dp(12), dp(4))
+        setPadding(dp(14), dp(6), dp(14), dp(6))
         setOnClickListener { onClick() }
+    }
+
+    private fun LinearLayout.addDlBtn(label: String, onClick: () -> Unit) {
+        val b = dlBtn(label, onClick)
+        b.layoutParams = LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.WRAP_CONTENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply { marginEnd = dp(8) }
+        addView(b)
+    }
+
+    // Lencana tipe berkas ala halaman unduhan Chrome: kotak rounded berisi
+    // label ekstensi, warna per kategori.
+    private fun dlIconFor(name: String, mime: String?): Pair<String, Int> {
+        val ext = name.substringAfterLast('.', "").lowercase()
+        val m = (mime ?: "").lowercase()
+        return when {
+            ext == "apk" || m == "application/vnd.android.package-archive" ->
+                "APK" to Color.rgb(52, 168, 83)
+            ext == "pdf" || m == "application/pdf" ->
+                "PDF" to Color.rgb(234, 67, 53)
+            ext in setOf("jpg", "jpeg", "png", "gif", "webp", "bmp") || m.startsWith("image/") ->
+                "IMG" to Color.rgb(161, 66, 244)
+            ext in setOf("mp4", "mkv", "avi", "mov", "webm", "3gp") || m.startsWith("video/") ->
+                "VID" to Color.rgb(217, 48, 37)
+            ext in setOf("mp3", "wav", "ogg", "flac", "m4a", "aac") || m.startsWith("audio/") ->
+                "AUD" to Color.rgb(230, 126, 34)
+            ext in setOf("zip", "rar", "7z", "tar", "gz", "bz2", "xz") ->
+                "ZIP" to Color.rgb(121, 85, 72)
+            ext.isNotEmpty() -> ext.uppercase().take(4) to Color.rgb(128, 134, 139)
+            else -> "FILE" to Color.rgb(128, 134, 139)
+        }
+    }
+
+    private fun dlIconChip(name: String, mime: String?): TextView {
+        val (label, color) = dlIconFor(name, mime)
+        return TextView(this).apply {
+            text = label
+            textSize = 10f
+            setTextColor(Color.WHITE)
+            setTypeface(typeface, android.graphics.Typeface.BOLD)
+            gravity = Gravity.CENTER
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = dp(10).toFloat()
+                setColor(color)
+            }
+            layoutParams = LinearLayout.LayoutParams(dp(42), dp(42))
+        }
+    }
+
+    // Kartu unduhan: permukaan rounded mengikuti tema terang/gelap aplikasi.
+    private fun dlCard(): LinearLayout = LinearLayout(this).apply {
+        orientation = LinearLayout.HORIZONTAL
+        gravity = Gravity.CENTER_VERTICAL
+        setPadding(dp(12), dp(12), dp(12), dp(12))
+        background = GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = dp(14).toFloat()
+            setColor(colPill)
+        }
+        layoutParams = LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply { setMargins(dp(12), dp(6), dp(12), dp(6)) }
+    }
+
+    // Kolom teks kartu: nama berkas tebal satu baris + baris status redup.
+    private fun dlCardTexts(name: String, status: String): LinearLayout {
+        val mid = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(
+                0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f
+            ).apply { marginStart = dp(12) }
+        }
+        mid.addView(TextView(this).apply {
+            text = name
+            setTextColor(colTextMain)
+            textSize = 14f
+            setTypeface(typeface, android.graphics.Typeface.BOLD)
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+        })
+        mid.addView(TextView(this).apply {
+            text = status
+            setTextColor(colTextDim)
+            textSize = 12f
+        })
+        return mid
     }
 
     private fun dlInfoText(t: DownloadTask): String {
@@ -558,35 +719,80 @@ class MainActivity : Activity() {
         return when (t.state) {
             DlState.QUEUED -> "Menunggu antrean…"
             DlState.RUNNING -> {
-                val pct = t.progressPct()
                 val thr = if (t.singleMode) "1 thread (mode tunggal)"
                     else t.threadLimit.toString() + " thread" + (if (t.fellBack) " (fallback)" else "")
-                dl + " / " + tot + (if (pct >= 0) " • " + pct + "%" else "") +
-                    " • " + fmtDlBytes(t.speedBps()) + "/s • " + thr
+                dl + " / " + tot + " • " + fmtDlBytes(t.speedBps()) + "/dtk • " + thr
             }
             DlState.PAUSED -> "Jeda • " + dl + " / " + tot
-            DlState.DONE -> "Selesai • " + tot
+            DlState.DONE -> tot + " • Selesai"
             DlState.FAILED -> "Gagal: " + (t.error ?: "")
             DlState.CANCELLED -> "Dibatalkan"
         }
     }
 
+    // Panel unduhan layar penuh ala halaman unduhan Chrome: header judul +
+    // tombol tutup, daftar kartu di bawahnya, tetap segar tiap 700 ms.
     private fun showDownloadsPanel() {
         DownloadHub.restore(this)
+        val dlg = Dialog(this)
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(16), dp(8), dp(16), dp(8))
+            setBackgroundColor(colBar)
         }
-        val scroll = ScrollView(this).apply { addView(root) }
-        val dlg = AlertDialog.Builder(this)
-            .setTitle("Download")
-            .setView(scroll)
-            .setPositiveButton("Tutup", null)
-            .create()
+        val header = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(20), dp(14), dp(8), dp(14))
+        }
+        header.addView(TextView(this).apply {
+            text = "Download"
+            setTextColor(colTextMain)
+            textSize = 19f
+            setTypeface(typeface, android.graphics.Typeface.BOLD)
+            layoutParams = LinearLayout.LayoutParams(
+                0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f
+            )
+        })
+        header.addView(Button(this).apply {
+            text = "✕"
+            textSize = 16f
+            setTextColor(colTextMain)
+            setBackgroundColor(Color.TRANSPARENT)
+            minWidth = 0
+            minimumWidth = 0
+            minHeight = 0
+            minimumHeight = 0
+            setPadding(dp(12), dp(6), dp(12), dp(6))
+            setOnClickListener { dlg.dismiss() }
+        })
+        root.addView(header)
+        root.addView(View(this).apply {
+            setBackgroundColor(colPill)
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, 1
+            )
+        })
+        val listBox = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(0, dp(6), 0, dp(12))
+        }
+        val scroll = ScrollView(this).apply {
+            addView(listBox)
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f
+            )
+        }
+        root.addView(scroll)
+        dlg.setContentView(root)
+        dlg.window?.setLayout(
+            WindowManager.LayoutParams.MATCH_PARENT,
+            WindowManager.LayoutParams.MATCH_PARENT
+        )
+        dlg.window?.setBackgroundDrawable(android.graphics.drawable.ColorDrawable(colBar))
         val handler = Handler(Looper.getMainLooper())
         val render = object : Runnable {
             override fun run() {
-                renderDlRows(root)
+                renderDlRows(listBox)
                 if (dlg.isShowing) handler.postDelayed(this, 700)
             }
         }
@@ -601,115 +807,115 @@ class MainActivity : Activity() {
         val liveUris = list.mapNotNull { it.publishedUri }.filter { it.isNotBlank() }.toSet()
         val hist = DownloadHub.history(this).filter { it.uri.isBlank() || it.uri !in liveUris }
         if (list.isEmpty() && hist.isEmpty()) {
-            root.addView(TextView(this).apply {
-                text = "Belum ada download."
+            val empty = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                gravity = Gravity.CENTER_HORIZONTAL
+                setPadding(dp(24), dp(56), dp(24), 0)
+            }
+            empty.addView(TextView(this).apply {
+                text = "⇩"
+                textSize = 40f
                 setTextColor(colTextDim)
-                textSize = 13f
+                gravity = Gravity.CENTER
             })
+            empty.addView(TextView(this).apply {
+                text = "Belum ada download"
+                textSize = 14f
+                setTextColor(colTextDim)
+                gravity = Gravity.CENTER
+                setPadding(0, dp(10), 0, 0)
+            })
+            root.addView(empty)
             return
         }
-        for (e in list) addDlRow(root, e)
+        // Unduhan aktif di atas; yang sudah selesai di bawahnya, terbaru dulu.
+        val active = list.filter { it.task.state != DlState.DONE && it.task.state != DlState.CANCELLED }
+        val finished = list.filter { it.task.state == DlState.DONE || it.task.state == DlState.CANCELLED }
+        for (e in active) addDlRow(root, e)
+        for (e in finished) addDlRow(root, e)
         for (h in hist) addDlHistoryRow(root, h)
     }
 
     private fun addDlRow(root: LinearLayout, e: DlEntry) {
         val t = e.task
-        val box = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(0, dp(8), 0, dp(8))
-        }
-        box.addView(TextView(this).apply {
-            text = t.fileName
-            setTextColor(colTextMain)
-            textSize = 14f
-            setTypeface(typeface, android.graphics.Typeface.BOLD)
-        })
         var infoTxt = dlInfoText(t)
         if (t.state == DlState.DONE && !e.savedLabel.isNullOrBlank()) infoTxt += "\n" + e.savedLabel
         if (!e.note.isNullOrBlank()) infoTxt += "\n" + e.note
-        box.addView(TextView(this).apply {
-            text = infoTxt
-            setTextColor(colTextDim)
-            textSize = 12f
-        })
+        val card = dlCard()
+        card.addView(dlIconChip(t.fileName, t.contentType ?: t.request.mimeType))
+        val mid = dlCardTexts(t.fileName, infoTxt)
         if (t.state == DlState.RUNNING || t.state == DlState.PAUSED || t.state == DlState.QUEUED) {
             val pct = t.progressPct()
-            box.addView(ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
+            mid.addView(ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
                 max = 100
                 progress = if (pct >= 0) pct else 0
                 isIndeterminate = pct < 0 && t.state == DlState.RUNNING
                 layoutParams = LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.MATCH_PARENT,
-                    LinearLayout.LayoutParams.WRAP_CONTENT
-                ).apply { topMargin = dp(4) }
+                    LinearLayout.LayoutParams.MATCH_PARENT, dp(6)
+                ).apply { topMargin = dp(8) }
             })
         }
-        val btnRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        val btnRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(10) }
+        }
         when (t.state) {
             DlState.RUNNING -> {
-                btnRow.addView(dlBtn("Jeda") { t.pause() })
-                btnRow.addView(dlBtn("Batal") { t.cancel() })
+                btnRow.addDlBtn("Jeda") { t.pause() }
+                btnRow.addDlBtn("Batal") { t.cancel() }
             }
             DlState.QUEUED -> {
-                btnRow.addView(dlBtn("Batal") { t.cancel() })
+                btnRow.addDlBtn("Batal") { t.cancel() }
             }
             DlState.PAUSED, DlState.FAILED -> {
-                btnRow.addView(dlBtn("Lanjut") {
+                btnRow.addDlBtn("Lanjut") {
                     try { t.request.cookie = CookieManager.getInstance().getCookie(t.request.url) } catch (ex: Exception) { }
                     t.requeue()
                     DownloadHub.pump(this)
                     ensureDownloadService()
-                })
-                btnRow.addView(dlBtn("Hapus") { t.deleteFilesOnly(); DownloadHub.removeEntry(e) })
+                }
+                btnRow.addDlBtn("Hapus") { t.deleteFilesOnly(); DownloadHub.removeEntry(e) }
             }
             DlState.DONE -> {
-                btnRow.addView(dlBtn("Buka") { openDlEntry(e) })
-                btnRow.addView(dlBtn("Hapus") { deleteDlEntry(e) })
+                btnRow.addDlBtn("Buka") { openDlEntry(e) }
+                btnRow.addDlBtn("Hapus") { deleteDlEntry(e) }
             }
             DlState.CANCELLED -> {
-                btnRow.addView(dlBtn("Hapus") { DownloadHub.removeEntry(e) })
+                btnRow.addDlBtn("Hapus") { DownloadHub.removeEntry(e) }
             }
         }
-        if (btnRow.childCount > 0) box.addView(btnRow)
-        root.addView(box)
-        root.addView(View(this).apply {
-            setBackgroundColor(colPill)
-            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 1)
-        })
+        if (btnRow.childCount > 0) mid.addView(btnRow)
+        card.addView(mid)
+        root.addView(card)
     }
 
     private fun addDlHistoryRow(root: LinearLayout, h: DlHistoryItem) {
-        val box = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(0, dp(8), 0, dp(8))
+        val card = dlCard()
+        card.addView(dlIconChip(h.name, null))
+        val mid = dlCardTexts(h.name, fmtDlBytes(h.size) + " • Selesai" + "\n" + h.label)
+        val btnRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(10) }
         }
-        box.addView(TextView(this).apply {
-            text = h.name
-            setTextColor(colTextMain)
-            textSize = 14f
-            setTypeface(typeface, android.graphics.Typeface.BOLD)
-        })
-        box.addView(TextView(this).apply {
-            text = "Selesai • " + fmtDlBytes(h.size) + "\n" + h.label
-            setTextColor(colTextDim)
-            textSize = 12f
-        })
-        val btnRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        btnRow.addView(dlBtn("Buka") { openDlHistory(h) })
-        btnRow.addView(dlBtn("Hapus") { deleteDlHistory(h) })
-        box.addView(btnRow)
-        root.addView(box)
-        root.addView(View(this).apply {
-            setBackgroundColor(colPill)
-            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 1)
-        })
+        btnRow.addDlBtn("Buka") { openDlHistory(h) }
+        btnRow.addDlBtn("Hapus") { deleteDlHistory(h) }
+        mid.addView(btnRow)
+        card.addView(mid)
+        root.addView(card)
     }
 
     private fun openDlEntry(e: DlEntry) {
         val uriStr = e.publishedUri
         if (!uriStr.isNullOrBlank()) {
             try {
-                val mime = e.task.request.mimeType
+                val mime = e.task.contentType
+                    ?: e.task.request.mimeType
                     ?: android.webkit.MimeTypeMap.getSingleton()
                         .getMimeTypeFromExtension(e.task.fileName.substringAfterLast('.', "").lowercase())
                     ?: "*/*"
@@ -1808,7 +2014,7 @@ class MainActivity : Activity() {
     private fun showCloudServerDialog() {
         val et = EditText(this).apply {
             setText(cloudBase())
-            hint = "https://proyek.up.railway.app/?token=<redacted>"
+            hint = "https://proyek.up.railway.app/?token=..."
             setSingleLine(true)
         }
         AlertDialog.Builder(this)
@@ -2350,15 +2556,150 @@ interface DlListener {
     fun onDlProgress(t: DownloadTask) {}
 }
 
-fun sanitizeFileName(raw: String?): String {
-    var n = (raw ?: "").substringAfterLast('/').substringAfterLast('\\').trim()
-    n = n.replace(Regex("[\\\\/:*?\"<>|\\p{Cntrl}]"), "_")
-    if (n.isBlank() || n == "." || n == "..") n = "download"
+// Ekstensi yang dikenal: kalau masih ada sampah URL sesudahnya (mis.
+// "file.apk&k=41853f..."), nama dipotong tepat di akhir ekstensi pertama.
+val DL_KNOWN_EXTS = listOf(
+    "apk", "zip", "rar", "7z", "tar", "gz", "pdf", "mp4", "mkv", "mp3",
+    "jpg", "jpeg", "png", "gif", "webp", "txt", "json", "bin", "exe",
+    "dmg", "iso", "doc", "docx", "xls", "xlsx"
+)
+
+// MIME -> ekstensi baku, untuk nama yang belum punya ekstensi sama sekali.
+val DL_MIME_EXT = mapOf(
+    "application/vnd.android.package-archive" to "apk",
+    "application/zip" to "zip",
+    "application/x-7z-compressed" to "7z",
+    "application/x-rar-compressed" to "rar",
+    "application/vnd.rar" to "rar",
+    "application/pdf" to "pdf",
+    "image/jpeg" to "jpg",
+    "image/png" to "png",
+    "image/gif" to "gif",
+    "image/webp" to "webp",
+    "video/mp4" to "mp4",
+    "video/x-matroska" to "mkv",
+    "audio/mpeg" to "mp3",
+    "text/plain" to "txt",
+    "application/json" to "json"
+)
+
+// Dekode persen (%XX, UTF-8) tanpa menyentuh '+' — nama berkas berasal dari
+// path URL / Content-Disposition, bukan form, jadi '+' memang literal.
+fun dlPercentDecode(s: String): String {
+    if (!s.contains('%')) return s
+    val bytes = java.io.ByteArrayOutputStream()
+    var i = 0
+    while (i < s.length) {
+        val c = s[i]
+        if (c == '%' && i + 2 < s.length) {
+            val v = s.substring(i + 1, i + 3).toIntOrNull(16)
+            if (v != null) {
+                bytes.write(v)
+                i += 3
+                continue
+            }
+        }
+        val b = c.toString().toByteArray(Charsets.UTF_8)
+        bytes.write(b, 0, b.size)
+        i++
+    }
+    return String(bytes.toByteArray(), Charsets.UTF_8)
+}
+
+fun dlHasExtension(n: String): Boolean {
+    val d = n.lastIndexOf('.')
+    if (d <= 0 || d >= n.length - 1) return false
+    val suf = n.substring(d + 1)
+    return suf.length <= 10 && suf.all { it.isLetterOrDigit() }
+}
+
+// Indeks akhir ekstensi dikenal yang mulai tepat sesudah titik di dotIdx,
+// atau -1. Ekstensi hanya sah kalau sesudahnya bukan huruf/angka (jadi
+// ".apk2" tidak dihitung sebagai ".apk", ".docx" tidak berhenti di ".doc").
+private fun dlExtEndAt(lower: String, dotIdx: Int): Int {
+    for (ext in DL_KNOWN_EXTS) {
+        val e = dotIdx + 1 + ext.length
+        if (e > lower.length) continue
+        if (lower.substring(dotIdx + 1, e) != ext) continue
+        if (e < lower.length && lower[e].isLetterOrDigit()) continue
+        return e
+    }
+    return -1
+}
+
+// Satu-satunya pembersih nama berkas unduhan — dipakai di mana pun nama
+// diturunkan (tebakan WebView, Content-Disposition server, sidecar).
+// Membuang sampah query yang bocor ke nama ("...apk&k=...", "?dl=1"),
+// membersihkan karakter ilegal, dan menegakkan ekstensi dari MIME asli.
+fun cleanDlFileName(raw: String?, mimeType: String? = null): String {
+    var n = (raw ?: "").substringAfterLast('/').substringAfterLast('\\')
+    n = dlPercentDecode(n)
+    val q = n.indexOf('?')
+    if (q >= 0) n = n.substring(0, q)
+    n = n.trim()
+    // Potong tepat sesudah ekstensi dikenal pertama kalau masih ada sampah
+    // di belakangnya (".tar.gz" dihitung satu ekstensi majemuk).
+    val lower = n.lowercase()
+    var i = 0
+    while (i < n.length) {
+        if (n[i] == '.') {
+            var end = dlExtEndAt(lower, i)
+            if (end >= 0) {
+                while (end < n.length && n[end] == '.') {
+                    val m = dlExtEndAt(lower, end)
+                    if (m < 0) break
+                    end = m
+                }
+                if (end < n.length) n = n.substring(0, end)
+                break
+            }
+        }
+        i++
+    }
+    n = n.replace(Regex("[\\\\/:*?\"<>|&\\p{Cntrl}]"), "_")
+    n = n.replace(Regex("\\.{2,}"), ".")
+    n = n.replace(Regex(" {2,}"), " ")
+    n = n.trim(' ', '.')
+    if (n.isBlank()) n = "download"
+    // Tegakkan ekstensi dari MIME asli.
+    val mime = (mimeType ?: "").substringBefore(';').trim().lowercase()
+    if (mime == "application/vnd.android.package-archive") {
+        if (!n.lowercase().endsWith(".apk")) {
+            val idx = n.lowercase().indexOf(".apk")
+            n = if (idx >= 0) n.substring(0, idx + 4) else n + ".apk"
+        }
+    } else {
+        val extForMime = DL_MIME_EXT[mime]
+        if (extForMime != null && !dlHasExtension(n)) n = n + "." + extForMime
+    }
     if (n.length > 120) {
-        val ext = if (n.contains('.')) "." + n.substringAfterLast('.').take(10) else ""
+        val ext = if (dlHasExtension(n)) "." + n.substringAfterLast('.') else ""
         n = n.take(120 - ext.length) + ext
     }
     return n
+}
+
+// Ambil nama berkas dari header Content-Disposition (bentuk filename*=
+// RFC 5987 didahulukan, lalu filename="..." / filename=...). Hasilnya
+// mentah — selalu lewatkan cleanDlFileName sebelum dipakai.
+fun dlFileNameFromDisposition(header: String?): String? {
+    if (header.isNullOrBlank()) return null
+    val star = Regex("filename\\*\\s*=\\s*([^;]+)", RegexOption.IGNORE_CASE).find(header)
+    if (star != null) {
+        var v = star.groupValues[1].trim().trim('"')
+        val q1 = v.indexOf('\'')
+        val q2 = if (q1 >= 0) v.indexOf('\'', q1 + 1) else -1
+        if (q2 >= 0) v = v.substring(q2 + 1)
+        val dec = dlPercentDecode(v)
+        if (dec.isNotBlank()) return dec
+    }
+    val plain = Regex("filename\\s*=\\s*\"([^\"]*)\"", RegexOption.IGNORE_CASE).find(header)
+        ?: Regex("filename\\s*=\\s*([^;]+)", RegexOption.IGNORE_CASE).find(header)
+    if (plain != null) {
+        val v = plain.groupValues[1].trim()
+        if (v.isNotBlank()) return v
+    }
+    return null
 }
 
 class DlSegment(val start: Long, val end: Long, @Volatile var done: Long = 0) {
@@ -2465,9 +2806,29 @@ class DownloadTask(
     @Volatile var singleMode: Boolean = false; private set
     @Volatile var listener: DlListener? = null
 
-    val fileName: String = sanitizeFileName(request.fileName)
+    @Volatile var fileName: String = cleanDlFileName(request.fileName, request.mimeType)
+        private set
+    // Content-Type asli dari respons final (diisi probe) — menang atas
+    // tebakan MIME dari nama berkas.
+    @Volatile var contentType: String? = null
+        private set
     val partFile: java.io.File get() = java.io.File(workDir, fileName + ".part")
     val sidecarFile: java.io.File get() = java.io.File(workDir, fileName + ".part.json")
+
+    // Dipanggil sesudah probe, sebelum segmen mulai menulis: nama dari
+    // Content-Disposition server (kalau ada) menang atas tebakan awal, dan
+    // ekstensi ditegakkan ulang dari Content-Type asli. Berkas .part +
+    // sidecar yang sudah ada (kasus resume) ikut berganti nama.
+    fun adoptFileName(serverName: String?, mime: String?) {
+        val m = mime?.takeIf { it.isNotBlank() } ?: request.mimeType
+        val cleaned = cleanDlFileName(serverName?.takeIf { it.isNotBlank() } ?: fileName, m)
+        if (cleaned == fileName) return
+        val oldPart = partFile
+        val oldSide = sidecarFile
+        fileName = cleaned
+        try { if (oldPart.exists() && oldPart.absolutePath != partFile.absolutePath) oldPart.renameTo(partFile) } catch (e: Exception) { }
+        try { if (oldSide.exists() && oldSide.absolutePath != sidecarFile.absolutePath) oldSide.renameTo(sidecarFile) } catch (e: Exception) { }
+    }
 
     private val downloaded = java.util.concurrent.atomic.AtomicLong(0)
     private val pauseReq = java.util.concurrent.atomic.AtomicBoolean(false)
@@ -2583,7 +2944,10 @@ class DownloadTask(
         return conn
     }
 
-    private class Probe(val total: Long, val ranges: Boolean, val etag: String?, val lastModified: String?)
+    private class Probe(
+        val total: Long, val ranges: Boolean, val etag: String?, val lastModified: String?,
+        val dispName: String? = null, val contentType: String? = null
+    )
 
     private fun probeWithRetry(): Probe {
         var attempt = 0
@@ -2594,13 +2958,17 @@ class DownloadTask(
                 val code = conn.responseCode
                 val etag = conn.getHeaderField("ETag")?.ifEmpty { null }
                 val lastMod = conn.getHeaderField("Last-Modified")?.ifEmpty { null }
+                val disp = dlFileNameFromDisposition(conn.getHeaderField("Content-Disposition"))
+                val ctype = conn.getHeaderField("Content-Type")
+                    ?.substringBefore(';')?.trim()?.lowercase()?.ifEmpty { null }
                 when {
                     code == 206 -> {
                         val cr = conn.getHeaderField("Content-Range") ?: ""
                         val total = cr.substringAfter('/', "").trim().toLongOrNull() ?: -1
-                        return if (total > 0) Probe(total, true, etag, lastMod) else Probe(-1, false, etag, lastMod)
+                        return if (total > 0) Probe(total, true, etag, lastMod, disp, ctype)
+                        else Probe(-1, false, etag, lastMod, disp, ctype)
                     }
-                    code == 200 -> return Probe(conn.contentLengthLong, false, etag, lastMod)
+                    code == 200 -> return Probe(conn.contentLengthLong, false, etag, lastMod, disp, ctype)
                     isThrottle(code) && attempt < 4 -> {
                         sleepQuiet(700)
                         continue
@@ -2620,6 +2988,8 @@ class DownloadTask(
             val probe = probeWithRetry()
             lastEtag = probe.etag
             lastLastMod = probe.lastModified
+            contentType = probe.contentType
+            adoptFileName(probe.dispName, probe.contentType)
             if (cancelReq.get()) { deletePartFiles(); setState(DlState.CANCELLED); return }
             if (pauseReq.get()) { setState(DlState.PAUSED); return }
             if (probe.total > 0) totalBytes = probe.total
@@ -3023,7 +3393,8 @@ fun publishDownload(ctx: Context, entry: DlEntry) {
         entry.note = "Berkas .part tidak ditemukan"
         return
     }
-    val mime = task.request.mimeType?.takeIf { it.isNotBlank() }
+    val mime = task.contentType?.takeIf { it.isNotBlank() }
+        ?: task.request.mimeType?.takeIf { it.isNotBlank() }
         ?: android.webkit.MimeTypeMap.getSingleton()
             .getMimeTypeFromExtension(task.fileName.substringAfterLast('.', "").lowercase())
         ?: "application/octet-stream"
