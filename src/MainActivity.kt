@@ -51,6 +51,7 @@ class MainActivity : Activity() {
     private lateinit var urlBar: EditText
     private lateinit var progress: ProgressBar
     private lateinit var tabStrip: LinearLayout
+    private lateinit var tabScroll: HorizontalScrollView
     private lateinit var container: FrameLayout
     private lateinit var topBar: LinearLayout
     private lateinit var stripRow: LinearLayout
@@ -234,6 +235,7 @@ class MainActivity : Activity() {
         }
         tabStrip = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         scroll.addView(tabStrip)
+        tabScroll = scroll
         stripRow.addView(scroll)
         root.addView(stripRow)
 
@@ -948,6 +950,16 @@ class MainActivity : Activity() {
         saveTabs()
         trimLoadedTabs()
         hideSuggest()
+        scrollStripToActive()
+    }
+
+    private fun scrollStripToActive() {
+        if (active < 0 || active >= tabs.size) return
+        val chip = tabs[active].box
+        tabScroll.post {
+            val target = chip.left - (tabScroll.width - chip.width) / 2
+            tabScroll.smoothScrollTo(maxOf(0, target), 0)
+        }
     }
 
     private fun closeTab(i: Int) {
