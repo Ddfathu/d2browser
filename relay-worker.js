@@ -158,8 +158,11 @@ export default {
         const rows = await env.MAILBOX_DB.prepare("SELECT k, v FROM mb WHERE k >= ? AND k < ? ORDER BY k").bind(lo, hi).all();
         const list = rows.results || [];
         if (list.length) {
-          const ph = list.map(() => "?").join(",");
-          await env.MAILBOX_DB.prepare("DELETE FROM mb WHERE k IN (" + ph + ")").bind(...list.map((r) => r.k)).run();
+          for (let i = 0; i < list.length; i += 50) {
+            const chunk = list.slice(i, i + 50);
+            const ph = chunk.map(() => "?").join(",");
+            await env.MAILBOX_DB.prepare("DELETE FROM mb WHERE k IN (" + ph + ")").bind(...chunk.map((r) => r.k)).run();
+          }
         }
         return Response.json(list.map((r) => r.v));
       }
