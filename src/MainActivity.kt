@@ -402,8 +402,8 @@ class MainActivity : Activity() {
         menu.menu.add(0, 13, 0, "Debug desktop: " + desktopFetchStatus)
         menu.menu.add(0, 14, 0, "Remote Muse: " + if (remoteOn) "ON" else "OFF")
         menu.menu.add(0, 15, 0, "Status remote: " + remoteStatus)
-        menu.menu.add(0, 16, 0, "Ganti Server Remote…")
-        menu.menu.add(0, 17, 0, "🔑 Buat Kunci Relay (daftar)")
+        menu.menu.add(0, 16, 0, "Masukan URL Server Remot")
+        menu.menu.add(0, 17, 0, "Buat URL Server Remot")
         menu.menu.add(0, 18, 0, "Interval cek relay: " + pollSeconds() + " detik")
         menu.menu.add(0, 19, 0, "\u2601 Mode Cloud: " + if (cloudOn) "ON" else "OFF")
         menu.menu.add(0, 21, 0, "\u21bb Restart Remote")
@@ -438,7 +438,7 @@ class MainActivity : Activity() {
                         if (remoteOn) {
                             Toast.makeText(this, "Remote Muse ON", Toast.LENGTH_SHORT).show()
                         } else {
-                            Toast.makeText(this, "Alamat relay masih kosong — daftar dulu lewat menu 🔑 Buat Kunci Relay, lalu tempel alamatmu di Ganti Server Remote", Toast.LENGTH_LONG).show()
+                            Toast.makeText(this, "Alamat relay masih kosong — daftar dulu lewat menu Buat URL Server Remot, lalu tempel alamatmu di Masukan URL Server Remot", Toast.LENGTH_LONG).show()
                         }
                     }
                 }
@@ -470,7 +470,7 @@ class MainActivity : Activity() {
                 }
                 17 -> {
                     createTab(registerUrl)
-                    Toast.makeText(this, "Isi nama -> buat kunci -> salin alamat relay-mu, tempel di Ganti Server Remote", Toast.LENGTH_LONG).show()
+                    Toast.makeText(this, "Isi nama -> buat kunci -> salin alamat relay-mu, tempel di Masukan URL Server Remot", Toast.LENGTH_LONG).show()
                 }
                 10 -> {
                     val t = tabs.getOrNull(active)
@@ -1569,7 +1569,7 @@ class MainActivity : Activity() {
         }
         AlertDialog.Builder(this)
             .setTitle("Server Remote")
-            .setMessage("Alamat relay pribadi kamu (dari halaman Buat Kunci Relay). Siapa pun yang tahu alamat lengkap ini bisa menyetir d2browser selama Remote Muse ON — jaga seperti password. Kosong = remote tidak bisa jalan.")
+            .setMessage("Alamat relay pribadi kamu (dari halaman Buat URL Server Remot). Siapa pun yang tahu alamat lengkap ini bisa menyetir d2browser selama Remote Muse ON — jaga seperti password. Kosong = remote tidak bisa jalan.")
             .setView(et)
             .setPositiveButton("Simpan") { _, _ ->
                 var v = et.text.toString().trim().trimEnd('/')
@@ -1639,7 +1639,7 @@ class MainActivity : Activity() {
     private fun startRemote() {
         if (relayBase().isBlank()) {
             remoteOn = false
-            remoteStatus = "alamat relay kosong \u2014 daftar dulu lewat menu Buat Kunci Relay"
+            remoteStatus = "alamat relay kosong \u2014 daftar dulu lewat menu Buat URL Server Remot"
             return
         }
         remoteOn = true
