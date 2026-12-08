@@ -75,6 +75,10 @@ class MainActivity : Activity() {
     // yang sedang menunggu hasil pemilih berkas + URI jepretan kamera.
     private var fileChooserCallback: ValueCallback<Array<Uri>>? = null
     private var pendingCaptureUri: Uri? = null
+    // Penghitung pemanggilan pemilih berkas (diagnostik v1.60): naik tiap
+    // openFileChooser dipanggil, disebut di toast DBG supaya pemanggilan
+    // ganda (yang membatalkan callback pertama) kelihatan di layar.
+    private var upDbgSeq = 0
     @Volatile private var desktopFetchStatus = "belum jalan"
     private val defaultRelay = ""
     private val registerUrl = "https://worker-kamu.workers.dev"
@@ -1172,7 +1176,24 @@ class MainActivity : Activity() {
     // renderer, jadi halaman menerima berkas kosong dan upload diam-diam
     // gagal (bug v1.58: "filenya gk ke kirim"). Sekarang aplikasi menyalin
     // byte-nya ke cacheDir/d2b-uploads/ dan menyerahkan file:// -nya.
+    // v1.60 (DIAGNOSTIK sementara): di HP pengguna (v1.59) pemilih kebuka,
+    // foto dipilih, tapi TIDAK terjadi apa-apa — toast "Berkas dipilih"
+    // pun tidak pernah muncul, jadi hasil mati SEBELUM penyerahan. Semua
+    // cabang mati di jalur lama diam seribu bahasa (callback null -> return
+    // tanpa jejak; parseResult kosong -> dianggap batal). v1.60 memasang
+    // toast + Log.d("D2BUP") di SETIAP cabang dan ekstraksi manual cadangan
+    // (clipData / data.data / EXTRA_STREAM) di onActivityResult.
+    private fun dbgUp(msg: String) {
+        try { android.util.Log.d("D2BUP", msg) } catch (e: Exception) { }
+        try { Toast.makeText(this, "DBG UP: " + msg, Toast.LENGTH_LONG).show() } catch (e: Exception) { }
+    }
+
     private fun openFileChooser(callback: ValueCallback<Array<Uri>>, params: WebChromeClient.FileChooserParams) {
+        upDbgSeq++
+        val dbgAccepts = try { params.acceptTypes?.joinToString(",") ?: "" } catch (e: Exception) { "?" }
+        dbgUp("chooser dibuka ke-" + upDbgSeq + ", accept=" + dbgAccepts +
+            " mode=" + params.mode +
+            " pending=" + (if (fileChooserCallback != null) "YA" else "tidak"))
         // Callback lama yang belum terjawab dibatalkan dulu supaya halaman
         // tidak menggantung menunggu selamanya.
         try { fileChooserCallback?.onReceiveValue(null) } catch (e: Exception) { }
@@ -1248,17 +1269,41 @@ class MainActivity : Activity() {
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
         if (requestCode != REQ_FILE_CHOOSER) return
-        val cb = fileChooserCallback ?: return
+        // Diagnostik v1.60: potret isi hasil MENTAH dulu, sebelum cabang
+        // mana pun — versi lama mati diam-diam di tiga tempat (callback
+        // null, parseResult kosong, dianggap batal) tanpa jejak sama sekali.
+        val clipCount = try { data?.clipData?.itemCount ?: 0 } catch (e: Exception) { -1 }
+        val hasDataUri = data?.data != null
+        val cb = fileChooserCallback
+        if (cb == null) {
+            dbgUp("cb null! code=" + resultCode +
+                " data=" + (if (data != null) "ada" else "null") +
+                " clip=" + clipCount + " dataUri=" + (if (hasDataUri) "ada" else "null") +
+                " buka ke-" + upDbgSeq)
+            return
+        }
         fileChooserCallback = null
         val captureUri = pendingCaptureUri
         pendingCaptureUri = null
         var results: Array<Uri>? = null
+        var parseCount = -1
+        var manualCount = -1
         if (resultCode == RESULT_OK) {
             // parseResult menangani pilihan tunggal (data.data) maupun
             // banyak berkas (data.clipData) dari pemilih SAF.
             results = try {
                 WebChromeClient.FileChooserParams.parseResult(resultCode, data)
             } catch (e: Exception) { null }
+            parseCount = results?.size ?: 0
+            if ((results == null || results.isEmpty()) && data != null) {
+                // parseResult CUMA membaca data.data + clipData. Sebagian
+                // pemilih (galeri OEM, Google Photos mode picker) menyerahkan
+                // hasil lewat EXTRA_STREAM — ekstrak manual dulu sebelum
+                // berani bilang ini batal (tambahan v1.60).
+                val manual = extractResultUrisManual(data)
+                manualCount = manual.size
+                if (manual.isNotEmpty()) results = manual
+            }
             if (results == null && captureUri != null && data?.data == null && data?.clipData == null) {
                 // Kamera menulis langsung ke EXTRA_OUTPUT: data kosong,
                 // hasilnya adalah URI capture yang disiapkan sebelumnya.
@@ -1267,6 +1312,10 @@ class MainActivity : Activity() {
         }
         val picked = results
         if (picked == null || picked.isEmpty()) {
+            dbgUp("hasil kosong (dianggap batal) code=" + resultCode +
+                " data=" + (if (data != null) "ada" else "null") +
+                " clip=" + clipCount + " dataUri=" + (if (hasDataUri) "ada" else "null") +
+                " parse=" + parseCount + " manual=" + manualCount + " cb=ok")
             if (captureUri != null) {
                 // Dibatalkan: buang entri MediaStore kosong supaya galeri
                 // tidak kotor.
@@ -1275,6 +1324,12 @@ class MainActivity : Activity() {
             try { cb.onReceiveValue(null) } catch (e: Exception) { }
             return
         }
+        dbgUp("code=" + resultCode +
+            " data=" + (if (data != null) "ada" else "null") +
+            " clip=" + clipCount +
+            " dataUri=" + (if (hasDataUri) "ada" else "null") +
+            " parse=" + parseCount + " manual=" + manualCount +
+            " final=" + picked.size + " cb=ok")
         if (captureUri != null && !picked.contains(captureUri)) {
             // Yang dipilih berkas lain, bukan jepretan kamera: buang entri
             // MediaStore kosong yang sempat disiapkan.
@@ -1283,6 +1338,47 @@ class MainActivity : Activity() {
         // Jangan serahkan URI SAF mentah — salin dulu ke berkas temp yang
         // pasti bisa dibaca renderer WebView (lihat deliverUploadResults).
         deliverUploadResults(cb, picked)
+    }
+
+    // Ekstraksi manual URI dari Intent hasil pemilih (cadangan parseResult,
+    // v1.60). Urutan: (a) semua item clipData, (b) data.data,
+    // (c) EXTRA_STREAM tunggal, (d) EXTRA_STREAM daftar. Array kosong
+    // berarti memang tidak ada URI di Intent itu dengan cara apa pun.
+    private fun extractResultUrisManual(data: Intent): Array<Uri> {
+        val out = ArrayList<Uri>()
+        try {
+            val cd = data.clipData
+            if (cd != null) {
+                for (i in 0 until cd.itemCount) {
+                    val u = try { cd.getItemAt(i).uri } catch (e: Exception) { null }
+                    if (u != null) out.add(u)
+                }
+            }
+        } catch (e: Exception) { }
+        if (out.isNotEmpty()) return out.toTypedArray()
+        val single = data.data
+        if (single != null) {
+            out.add(single)
+            return out.toTypedArray()
+        }
+        try {
+            @Suppress("DEPRECATION")
+            val s = data.getParcelableExtra<Uri>(Intent.EXTRA_STREAM)
+            if (s != null) out.add(s)
+        } catch (e: Exception) { }
+        if (out.isNotEmpty()) return out.toTypedArray()
+        try {
+            @Suppress("DEPRECATION")
+            val list = data.getParcelableArrayListExtra<Uri>(Intent.EXTRA_STREAM)
+            if (list != null) {
+                for (u in list) {
+                    @Suppress("UNCHECKED_CAST")
+                    val uu = u as? Uri
+                    if (uu != null) out.add(uu)
+                }
+            }
+        } catch (e: Exception) { }
+        return out.toTypedArray()
     }
 
     private data class UploadInfo(val name: String, val size: Long, val mime: String?)
