@@ -34,6 +34,7 @@ import android.view.View
 import android.view.WindowManager
 import android.view.inputmethod.EditorInfo
 import android.webkit.CookieManager
+import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
 import android.webkit.WebSettings
 import android.webkit.WebView
@@ -69,10 +70,14 @@ class MainActivity : Activity() {
     private var pullStartX = -1f
     private var pullTriggered = false
     private var devMode = false
+    // Upload berkas dari halaman web (<input type=file>): callback WebView
+    // yang sedang menunggu hasil pemilih berkas + URI jepretan kamera.
+    private var fileChooserCallback: ValueCallback<Array<Uri>>? = null
+    private var pendingCaptureUri: Uri? = null
     @Volatile private var desktopFetchStatus = "belum jalan"
     private val defaultRelay = ""
     private val registerUrl = "https://worker-kamu.workers.dev"
-    private val cloudDefault = "https://server-cloud-kamu.up.railway.app/?token=<redacted>"
+    private val cloudDefault = "https://server-cloud-kamu.up.railway.app/?token=TOKEN_KAMU"
     private fun cloudBase(): String {
         val v = if (::prefs.isInitialized) (prefs.getString("cloud_base", "") ?: "").trim() else ""
         return if (v.isNotEmpty()) v else cloudDefault
@@ -103,6 +108,7 @@ class MainActivity : Activity() {
 
     companion object {
         @Volatile var liveInstance: MainActivity? = null
+        const val REQ_FILE_CHOOSER = 1001
     }
 
     private inner class Tab(var web: WebView, val box: LinearLayout, val titleBtn: Button) {
@@ -1131,11 +1137,126 @@ class MainActivity : Activity() {
                     tab.titleBtn.text = chipLabel(tab)
                 }
             }
+            override fun onShowFileChooser(webView: WebView?, filePathCallback: ValueCallback<Array<Uri>>?, fileChooserParams: WebChromeClient.FileChooserParams?): Boolean {
+                if (filePathCallback == null || fileChooserParams == null) return false
+                openFileChooser(filePathCallback, fileChooserParams)
+                return true
+            }
         }
         web.setDownloadListener { dlUrl, dlUa, dlDisp, dlMime, dlLen ->
             onDownloadStart(tab, dlUrl, dlUa, dlDisp, dlMime, dlLen)
         }
         web.setOnTouchListener { v, ev -> handlePull(v as WebView, ev); false }
+    }
+
+    // ================= UPLOAD BERKAS (<input type=file>) =================
+    // WebView tidak menyediakan pemilih berkas bawaan: tanpa
+    // onShowFileChooser, tombol upload di SEMUA situs mati total (bug
+    // v1.57 ke bawah). Di sini callback halaman disimpan, pemilih berkas
+    // sistem (SAF — tanpa izin penyimpanan) diluncurkan lewat
+    // startActivityForResult (proyek ini tanpa androidx, jadi bukan
+    // ActivityResultLauncher), dan hasilnya diserahkan balik ke halaman.
+    // Bonus kamera: ACTION_IMAGE_CAPTURE dengan output ke entri MediaStore
+    // — tanpa FileProvider dan tanpa izin CAMERA, aplikasi kameralah yang
+    // menulis berkasnya (berlaku API 26+).
+    private fun openFileChooser(callback: ValueCallback<Array<Uri>>, params: WebChromeClient.FileChooserParams) {
+        // Callback lama yang belum terjawab dibatalkan dulu supaya halaman
+        // tidak menggantung menunggu selamanya.
+        try { fileChooserCallback?.onReceiveValue(null) } catch (e: Exception) { }
+        fileChooserCallback = callback
+        pendingCaptureUri = null
+
+        val picker: Intent = try {
+            params.createIntent()
+        } catch (e: Exception) {
+            Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                addCategory(Intent.CATEGORY_OPENABLE)
+                type = "*/*"
+            }
+        }
+        if (params.mode == WebChromeClient.FileChooserParams.MODE_OPEN_MULTIPLE) {
+            picker.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
+        }
+        picker.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+
+        // Opsi kamera ditawarkan saat situs memang meminta capture, atau
+        // tipe yang diterima memang gambar / bebas.
+        val accepts = try { params.acceptTypes?.toList() ?: emptyList() } catch (e: Exception) { emptyList() }
+        val wantsImage = params.isCaptureEnabled || accepts.isEmpty() ||
+            accepts.any { it.contains("image") || it == "*/*" || it.isBlank() }
+        var cameraIntent: Intent? = null
+        if (wantsImage) {
+            try {
+                val uri = makeCaptureUri()
+                if (uri != null) {
+                    val ci = Intent(MediaStore.ACTION_IMAGE_CAPTURE)
+                    ci.putExtra(MediaStore.EXTRA_OUTPUT, uri)
+                    ci.addFlags(Intent.FLAG_GRANT_WRITE_URI_PERMISSION or Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    if (ci.resolveActivity(packageManager) != null) {
+                        cameraIntent = ci
+                        pendingCaptureUri = uri
+                    } else {
+                        try { contentResolver.delete(uri, null, null) } catch (e: Exception) { }
+                    }
+                }
+            } catch (e: Exception) { cameraIntent = null; pendingCaptureUri = null }
+        }
+
+        try {
+            val chooser = Intent.createChooser(picker, "Pilih berkas")
+            if (cameraIntent != null) {
+                chooser.putExtra(Intent.EXTRA_INITIAL_INTENTS, arrayOf(cameraIntent))
+            }
+            @Suppress("DEPRECATION")
+            startActivityForResult(chooser, REQ_FILE_CHOOSER)
+        } catch (e: Exception) {
+            // Tidak ada aplikasi pemilih/kamera sama sekali: jawab null
+            // supaya halaman tahu upload dibatalkan, jangan menggantung.
+            try { callback.onReceiveValue(null) } catch (e2: Exception) { }
+            if (fileChooserCallback === callback) fileChooserCallback = null
+            pendingCaptureUri = null
+            Toast.makeText(this, "Tidak ada aplikasi pemilih berkas", Toast.LENGTH_LONG).show()
+        }
+    }
+
+    private fun makeCaptureUri(): Uri? {
+        val values = ContentValues()
+        values.put(MediaStore.Images.Media.DISPLAY_NAME, "d2b-" + System.currentTimeMillis() + ".jpg")
+        values.put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            values.put(MediaStore.Images.Media.RELATIVE_PATH, Environment.DIRECTORY_PICTURES)
+        }
+        return try {
+            contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
+        } catch (e: Exception) { null }
+    }
+
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode != REQ_FILE_CHOOSER) return
+        val cb = fileChooserCallback ?: return
+        fileChooserCallback = null
+        val captureUri = pendingCaptureUri
+        pendingCaptureUri = null
+        var results: Array<Uri>? = null
+        if (resultCode == RESULT_OK) {
+            // parseResult menangani pilihan tunggal (data.data) maupun
+            // banyak berkas (data.clipData) dari pemilih SAF.
+            results = try {
+                WebChromeClient.FileChooserParams.parseResult(resultCode, data)
+            } catch (e: Exception) { null }
+            if (results == null && captureUri != null && data?.data == null && data?.clipData == null) {
+                // Kamera menulis langsung ke EXTRA_OUTPUT: data kosong,
+                // hasilnya adalah URI capture yang disiapkan sebelumnya.
+                results = arrayOf(captureUri)
+            }
+        }
+        if (captureUri != null && (results == null || !results.contains(captureUri))) {
+            // Dibatalkan, atau yang dipilih berkas lain: buang entri
+            // MediaStore kosong supaya galeri tidak kotor.
+            try { contentResolver.delete(captureUri, null, null) } catch (e: Exception) { }
+        }
+        try { cb.onReceiveValue(results) } catch (e: Exception) { }
     }
 
     private fun submitUrlBar() {
@@ -2530,8 +2651,8 @@ class MainActivity : Activity() {
 
 
 // ================= MESIN DOWNLOAD (JVM murni, tanpa impor Android) =================
-// Download multi-thread ala 1DM+: satu berkas dipecah jadi sampai 32 segmen
-// paralel (HTTP Range), dengan tangga fallback otomatis 32 -> 16 -> 8 -> 1
+// Download multi-thread ala 1DM+: satu berkas dipecah jadi sampai 64 segmen
+// paralel (HTTP Range), dengan tangga fallback otomatis 64 -> 32 -> 16 -> 8 -> 1
 // kalau server menolak/mencekik koneksi paralel (HTTP 403/429/503 atau
 // koneksi gagal berulang). Kalau Range tidak didukung sama sekali: mode
 // tunggal satu koneksi. Berkas .part + sidecar JSON menyimpan progres per
@@ -2796,7 +2917,7 @@ class DownloadTask(
     val id: String,
     val request: DlRequest,
     val workDir: java.io.File,
-    val maxSegments: Int = 32
+    val maxSegments: Int = 64
 ) {
     @Volatile var state: DlState = DlState.QUEUED; private set
     @Volatile var totalBytes: Long = if (request.knownSize > 0) request.knownSize else -1; private set
@@ -3158,8 +3279,10 @@ class DownloadTask(
     // -> turunkan jumlah thread yang boleh jalan bersamaan. Ada masa tenggang
     // setelah tiap penurunan: segmen yang sudah terlanjur jalan harus sempat
     // surut dulu, kalau tidak tangga akan anjlok sekaligus ke 1 hanya karena
-    // sisa antrean lama (terbukti di uji JVM: 12x 429 dari server membuat
-    // tangga jatuh 32 -> 16 -> 1 dalam 200 ms padahal server cuma sanggup 8).
+    // sisa antrean lama (terbukti di uji JVM era 32 thread: 12x 429 dari
+    // server membuat tangga jatuh 32 -> 16 -> 1 dalam 200 ms padahal server
+    // cuma sanggup 8; masa tenggang + hitungan strike menjaga tangga 64
+    // turun selangkah demi selangkah: 64 -> 32 -> 16 -> 8 -> 1).
     @Volatile private var lastStepDownAt = 0L
 
     private fun onThrottleStrike() {
@@ -3176,6 +3299,7 @@ class DownloadTask(
         val g = gate ?: return
         val cur = g.limit
         val next = when {
+            cur > 32 -> 32
             cur > 16 -> 16
             cur > 8 -> 8
             cur > 1 -> 1
@@ -3314,7 +3438,7 @@ class DownloadTask(
     }
 
     companion object {
-        const val SEG_MIN_BYTES: Long = 512L * 1024L
+        const val SEG_MIN_BYTES: Long = 256L * 1024L
         const val STEP_GRACE_MS: Long = 1500L
 
         fun fromSidecar(workDir: java.io.File, sidecar: java.io.File): DownloadTask? {
