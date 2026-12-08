@@ -54,6 +54,7 @@ import android.widget.Toast
 import android.content.ContentValues
 import android.os.Environment
 import android.provider.MediaStore
+import android.provider.OpenableColumns
 
 class MainActivity : Activity() {
     private lateinit var urlBar: EditText
@@ -77,7 +78,7 @@ class MainActivity : Activity() {
     @Volatile private var desktopFetchStatus = "belum jalan"
     private val defaultRelay = ""
     private val registerUrl = "https://worker-kamu.workers.dev"
-    private val cloudDefault = "https://server-cloud-kamu.up.railway.app/?token=TOKEN_KAMU"
+    private val cloudDefault = "https://server-cloud-kamu.up.railway.app/?token=<redacted>"
     private fun cloudBase(): String {
         val v = if (::prefs.isInitialized) (prefs.getString("cloud_base", "") ?: "").trim() else ""
         return if (v.isNotEmpty()) v else cloudDefault
@@ -1048,6 +1049,12 @@ class MainActivity : Activity() {
             javaScriptCanOpenWindowsAutomatically = true
             domStorageEnabled = true
             databaseEnabled = true
+            // Upload berkas: hasil pemilih disalin ke berkas temp lokal dan
+            // diserahkan sebagai file:// — renderer WebView wajib boleh
+            // membaca berkas & konten lokal supaya berkasnya benar-benar
+            // terkirim (default-nya tidak dijamin di targetSdk 34).
+            allowFileAccess = true
+            allowContentAccess = true
             loadWithOverviewMode = true
             useWideViewPort = true
             builtInZoomControls = true
@@ -1159,12 +1166,19 @@ class MainActivity : Activity() {
     // Bonus kamera: ACTION_IMAGE_CAPTURE dengan output ke entri MediaStore
     // — tanpa FileProvider dan tanpa izin CAMERA, aplikasi kameralah yang
     // menulis berkasnya (berlaku API 26+).
+    // v1.59: URI hasil pemilih TIDAK diserahkan mentah-mentah lagi. Izin
+    // baca SAF menempel ke proses aplikasi, sedangkan renderer WebView
+    // proses terpisah — di HyperOS URI content:// itu tidak bisa dibuka
+    // renderer, jadi halaman menerima berkas kosong dan upload diam-diam
+    // gagal (bug v1.58: "filenya gk ke kirim"). Sekarang aplikasi menyalin
+    // byte-nya ke cacheDir/d2b-uploads/ dan menyerahkan file:// -nya.
     private fun openFileChooser(callback: ValueCallback<Array<Uri>>, params: WebChromeClient.FileChooserParams) {
         // Callback lama yang belum terjawab dibatalkan dulu supaya halaman
         // tidak menggantung menunggu selamanya.
         try { fileChooserCallback?.onReceiveValue(null) } catch (e: Exception) { }
         fileChooserCallback = callback
         pendingCaptureUri = null
+        cleanupStaleUploads()
 
         val picker: Intent = try {
             params.createIntent()
@@ -1251,12 +1265,141 @@ class MainActivity : Activity() {
                 results = arrayOf(captureUri)
             }
         }
-        if (captureUri != null && (results == null || !results.contains(captureUri))) {
-            // Dibatalkan, atau yang dipilih berkas lain: buang entri
-            // MediaStore kosong supaya galeri tidak kotor.
+        val picked = results
+        if (picked == null || picked.isEmpty()) {
+            if (captureUri != null) {
+                // Dibatalkan: buang entri MediaStore kosong supaya galeri
+                // tidak kotor.
+                try { contentResolver.delete(captureUri, null, null) } catch (e: Exception) { }
+            }
+            try { cb.onReceiveValue(null) } catch (e: Exception) { }
+            return
+        }
+        if (captureUri != null && !picked.contains(captureUri)) {
+            // Yang dipilih berkas lain, bukan jepretan kamera: buang entri
+            // MediaStore kosong yang sempat disiapkan.
             try { contentResolver.delete(captureUri, null, null) } catch (e: Exception) { }
         }
-        try { cb.onReceiveValue(results) } catch (e: Exception) { }
+        // Jangan serahkan URI SAF mentah — salin dulu ke berkas temp yang
+        // pasti bisa dibaca renderer WebView (lihat deliverUploadResults).
+        deliverUploadResults(cb, picked)
+    }
+
+    private data class UploadInfo(val name: String, val size: Long, val mime: String?)
+
+    // Nama tampil + ukuran + MIME dari metadata penyedia konten. Untuk
+    // file:// dibaca langsung dari berkasnya.
+    private fun queryUploadInfo(uri: Uri): UploadInfo {
+        if (uri.scheme == "file") {
+            val f = java.io.File(uri.path ?: "")
+            return UploadInfo(f.name, if (f.exists()) f.length() else -1L, null)
+        }
+        var name = ""
+        var size = -1L
+        try {
+            contentResolver.query(uri, null, null, null, null)?.use { c ->
+                if (c.moveToFirst()) {
+                    val ni = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                    if (ni >= 0 && !c.isNull(ni)) name = c.getString(ni) ?: ""
+                    val si = c.getColumnIndex(OpenableColumns.SIZE)
+                    if (si >= 0 && !c.isNull(si)) size = c.getLong(si)
+                }
+            }
+        } catch (e: Exception) { }
+        if (name.isBlank()) name = uri.lastPathSegment ?: ""
+        val mime = try { contentResolver.getType(uri) } catch (e: Exception) { null }
+        return UploadInfo(name, size, mime)
+    }
+
+    // Salin satu URI ke cacheDir/d2b-uploads/<unik>-<nama bersih>.
+    // Mengembalikan (URI file://, byte tersalin), atau null kalau berkas
+    // terlalu besar untuk disalin / aliran tidak bisa dibuka / salinan
+    // janggal — pemanggil lalu menyerahkan URI aslinya apa adanya.
+    private fun copyUploadToTemp(uri: Uri, info: UploadInfo, idx: Int): Pair<Uri, Long>? {
+        if (uri.scheme == "file") {
+            val f = java.io.File(uri.path ?: "")
+            return if (f.exists()) Pair(uri, f.length()) else null
+        }
+        if (info.size > UPLOAD_COPY_MAX_BYTES) return null
+        return try {
+            val dir = java.io.File(cacheDir, "d2b-uploads")
+            if (!dir.exists()) dir.mkdirs()
+            val safeName = sanitizeUploadName(info.name, info.mime)
+            val outFile = java.io.File(dir, System.currentTimeMillis().toString() + "-" + idx + "-" + safeName)
+            val ins = contentResolver.openInputStream(uri) ?: return null
+            val copied = ins.use { input ->
+                java.io.FileOutputStream(outFile).use { out -> copyStreamBytes(input, out) }
+            }
+            if (copied <= 0L && info.size > 0L) {
+                try { outFile.delete() } catch (e: Exception) { }
+                return null
+            }
+            Pair(Uri.fromFile(outFile), copied)
+        } catch (e: Exception) { null }
+    }
+
+    // Serahkan hasil pemilih ke halaman: setiap content:// disalin dulu ke
+    // berkas temp (di benang latar, callback dijawab tepat sekali lewat
+    // runOnUiThread), file:// diserahkan langsung. Sesudah penyerahan,
+    // Toast menegaskan berkas yang dipilih BESERTA ukurannya — bukti di
+    // layar bahwa aplikasi benar-benar memegang berkasnya; kalau situs
+    // tetap menolak sesudah ini, masalahnya di sisi situs.
+    private fun deliverUploadResults(cb: ValueCallback<Array<Uri>>, picked: Array<Uri>) {
+        val infos = picked.map { queryUploadInfo(it) }
+        if (picked.all { it.scheme == "file" }) {
+            try { cb.onReceiveValue(picked) } catch (e: Exception) { }
+            toastUploadPicked(infos.map { Pair(it.name, it.size) })
+            return
+        }
+        val delivered = java.util.concurrent.atomic.AtomicBoolean(false)
+        Thread {
+            val finalUris = arrayOfNulls<Uri>(picked.size)
+            val shown = arrayOfNulls<Pair<String, Long>>(picked.size)
+            for (i in picked.indices) {
+                val cp = copyUploadToTemp(picked[i], infos[i], i)
+                if (cp != null) {
+                    finalUris[i] = cp.first
+                    shown[i] = Pair(infos[i].name, cp.second)
+                } else {
+                    // Salinan gagal / terlalu besar: serahkan URI asli.
+                    finalUris[i] = picked[i]
+                    shown[i] = Pair(infos[i].name, infos[i].size)
+                }
+            }
+            if (delivered.compareAndSet(false, true)) {
+                runOnUiThread {
+                    @Suppress("UNCHECKED_CAST")
+                    try { cb.onReceiveValue(finalUris as Array<Uri>) } catch (e: Exception) { }
+                    val entries = shown.filterNotNull()
+                    toastUploadPicked(entries)
+                }
+            }
+        }.start()
+    }
+
+    private fun toastUploadPicked(entries: List<Pair<String, Long>>) {
+        if (entries.isEmpty()) return
+        val msg = if (entries.size == 1) {
+            "Berkas dipilih: " + entries[0].first + " (" + fmtDlBytes(entries[0].second) + ")"
+        } else {
+            entries.size.toString() + " berkas dipilih"
+        }
+        Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
+    }
+
+    // Berkas temp upload yang umurnya lewat 24 jam dibersihkan (dipanggil
+    // tiap pemilih berkas dibuka) supaya cache tidak membengkak.
+    private fun cleanupStaleUploads() {
+        try {
+            val dir = java.io.File(cacheDir, "d2b-uploads")
+            val files = dir.listFiles() ?: return
+            val cutoff = System.currentTimeMillis() - 24L * 60 * 60 * 1000
+            for (f in files) {
+                if (f.isFile && f.lastModified() < cutoff) {
+                    try { f.delete() } catch (e: Exception) { }
+                }
+            }
+        } catch (e: Exception) { }
     }
 
     private fun submitUrlBar() {
@@ -2822,6 +2965,40 @@ fun dlFileNameFromDisposition(header: String?): String? {
     }
     return null
 }
+
+// ================= SALINAN UPLOAD (JVM murni) =================
+// Inti perbaikan upload v1.59: URI content:// hasil pemilih SAF diberi
+// izin baca ke PROSES APLIKASI, bukan ke proses renderer WebView — di
+// banyak perangkat (terutama HyperOS) renderer tidak bisa membuka URI
+// itu, halaman menerima berkas kosong, dan upload diam-diam tidak
+// mengirim apa pun. Jadi aplikasi menyalin sendiri byte-nya ke berkas
+// temp lokal dan menyerahkan file:// yang pasti bisa dibaca WebView.
+// Dua fungsi di bawah ini murni java.* supaya bisa diuji di JVM biasa.
+
+// Nama berkas temp upload: pembersih yang sama dengan nama unduhan.
+fun sanitizeUploadName(raw: String?, mimeType: String? = null): String =
+    cleanDlFileName(raw, mimeType)
+
+// Salin seluruh aliran byte; mengembalikan jumlah byte yang tersalin.
+fun copyStreamBytes(ins: java.io.InputStream, out: java.io.OutputStream): Long {
+    val buf = ByteArray(64 * 1024)
+    var total = 0L
+    while (true) {
+        val n = ins.read(buf)
+        if (n < 0) break
+        if (n > 0) {
+            out.write(buf, 0, n)
+            total += n.toLong()
+        }
+    }
+    out.flush()
+    return total
+}
+
+// Di atas batas ini berkas TIDAK disalin (URI asli diserahkan apa adanya)
+// supaya penyalinan tidak membekukan UI / menghabiskan cache demi satu
+// berkas raksasa; foto dan berkas wajar jauh di bawah angka ini.
+const val UPLOAD_COPY_MAX_BYTES = 50L * 1024 * 1024
 
 class DlSegment(val start: Long, val end: Long, @Volatile var done: Long = 0) {
     val length: Long get() = if (end >= start) end - start + 1 else 0
